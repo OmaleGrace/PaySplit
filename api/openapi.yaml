@@ -1,0 +1,572 @@
+openapi: 3.0.3
+info:
+  title: PaySplit API
+  version: 1.0.0
+  description: |
+    PaySplit backend API for salary splitting, wallet management, KYC, and Paystack test-mode payments.
+    All money amounts are in integer kobo (minor units).
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local
+security:
+  - bearerAuth: []
+tags:
+  - name: Auth
+  - name: KYC
+  - name: Wallets
+  - name: Beneficiaries
+  - name: Split Rules
+  - name: Splits
+  - name: Transactions
+  - name: Payments
+  - name: Webhooks
+paths:
+  /health:
+    get:
+      summary: Health check
+      security: []
+      responses:
+        '200':
+          description: OK
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh tokens
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout (revoke refresh session)
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200': { description: OK }
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request password reset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { description: OK }
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Reset password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        '200': { description: OK }
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Verify email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200': { description: OK }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      responses:
+        '200': { description: OK }
+  /kyc/verify:
+    post:
+      tags: [KYC]
+      summary: Submit KYC verification (NIN/BVN) via Dojah sandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KYCVerifyRequest'
+      responses:
+        '200': { description: OK }
+  /kyc/status:
+    get:
+      tags: [KYC]
+      summary: Get KYC status
+      responses:
+        '200': { description: OK }
+  /kyc/history:
+    get:
+      tags: [KYC]
+      summary: Get KYC verification history
+      responses:
+        '200': { description: OK }
+  /wallets:
+    get:
+      tags: [Wallets]
+      summary: List wallets
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Wallets]
+      summary: Create wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWalletRequest'
+      responses:
+        '201': { description: Created }
+  /wallets/{id}:
+    get:
+      tags: [Wallets]
+      summary: Get wallet
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+  /wallets/{id}/transactions:
+    get:
+      tags: [Wallets]
+      summary: Wallet transaction history
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200': { description: OK }
+  /beneficiaries:
+    get:
+      tags: [Beneficiaries]
+      summary: List beneficiaries
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Beneficiaries]
+      summary: Create beneficiary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBeneficiaryRequest'
+      responses:
+        '201': { description: Created }
+  /beneficiaries/{id}:
+    get:
+      tags: [Beneficiaries]
+      summary: Get beneficiary
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+    put:
+      tags: [Beneficiaries]
+      summary: Update beneficiary
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBeneficiaryRequest'
+      responses:
+        '200': { description: OK }
+    delete:
+      tags: [Beneficiaries]
+      summary: Delete beneficiary
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204': { description: No Content }
+  /banks:
+    get:
+      tags: [Beneficiaries]
+      summary: List banks (Paystack)
+      responses:
+        '200': { description: OK }
+  /banks/resolve:
+    post:
+      tags: [Beneficiaries]
+      summary: Resolve bank account (Paystack)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bank_code, account_number]
+              properties:
+                bank_code: { type: string }
+                account_number: { type: string }
+      responses:
+        '200': { description: OK }
+  /split-rules:
+    get:
+      tags: [Split Rules]
+      summary: List split rules
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Split Rules]
+      summary: Create split rule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSplitRuleRequest'
+      responses:
+        '201': { description: Created }
+  /split-rules/{id}:
+    put:
+      tags: [Split Rules]
+      summary: Update split rule
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSplitRuleRequest'
+      responses:
+        '200': { description: OK }
+    delete:
+      tags: [Split Rules]
+      summary: Delete split rule
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204': { description: No Content }
+  /split-rules/preview:
+    post:
+      tags: [Split Rules]
+      summary: Preview split allocations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreviewRequest'
+      responses:
+        '200': { description: OK }
+  /splits/execute:
+    post:
+      tags: [Splits]
+      summary: Execute split manually
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecuteSplitRequest'
+      responses:
+        '200': { description: OK }
+  /splits:
+    get:
+      tags: [Splits]
+      summary: List split runs
+      parameters:
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200': { description: OK }
+  /splits/{id}:
+    get:
+      tags: [Splits]
+      summary: Get split run
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+  /transactions:
+    get:
+      tags: [Transactions]
+      summary: List transactions
+      parameters:
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+        - $ref: '#/components/parameters/FromParam'
+        - $ref: '#/components/parameters/ToParam'
+      responses:
+        '200': { description: OK }
+  /transactions/statement.csv:
+    get:
+      tags: [Transactions]
+      summary: Download CSV statement
+      parameters:
+        - $ref: '#/components/parameters/FromParam'
+        - $ref: '#/components/parameters/ToParam'
+      responses:
+        '200':
+          description: CSV
+          content:
+            text/csv:
+              schema:
+                type: string
+  /transactions/{id}:
+    get:
+      tags: [Transactions]
+      summary: Get transaction
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+  /transactions/{id}/receipt:
+    get:
+      tags: [Transactions]
+      summary: Get transaction receipt
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+  /payments/initialize:
+    post:
+      tags: [Payments]
+      summary: Initialize Paystack deposit (test mode)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitializePaymentRequest'
+      responses:
+        '200': { description: OK }
+  /payments/verify:
+    get:
+      tags: [Payments]
+      summary: Verify Paystack transaction
+      parameters:
+        - name: reference
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: OK }
+  /webhooks/paystack:
+    post:
+      tags: [Webhooks]
+      summary: Paystack webhook (signature verified)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200': { description: OK }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    LimitParam:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100 }
+    OffsetParam:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0 }
+    FromParam:
+      name: from
+      in: query
+      schema: { type: string, format: date-time }
+    ToParam:
+      name: to
+      in: query
+      schema: { type: string, format: date-time }
+  schemas:
+    RegisterRequest:
+      type: object
+      required: [email, full_name, password]
+      properties:
+        email: { type: string, format: email }
+        full_name: { type: string }
+        phone: { type: string }
+        password: { type: string, minLength: 8 }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string }
+        password: { type: string }
+    RefreshRequest:
+      type: object
+      properties:
+        refresh_token: { type: string }
+    AuthResponse:
+      type: object
+      properties:
+        user:
+          type: object
+        tokens:
+          type: object
+          properties:
+            access_token: { type: string }
+            refresh_token: { type: string }
+            token_type: { type: string }
+            expires_in: { type: integer }
+    KYCVerifyRequest:
+      type: object
+      required: [type, id_number]
+      properties:
+        type: { type: string, enum: [nin, bvn] }
+        id_number: { type: string }
+        first_name: { type: string }
+        last_name: { type: string }
+        date_of_birth: { type: string, format: date }
+    CreateWalletRequest:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [main, savings] }
+        currency: { type: string, default: NGN }
+    CreateBeneficiaryRequest:
+      type: object
+      required: [name, bank_name, bank_code, account_number]
+      properties:
+        name: { type: string }
+        relationship: { type: string }
+        bank_name: { type: string }
+        bank_code: { type: string }
+        account_number: { type: string }
+        account_name: { type: string }
+    UpdateBeneficiaryRequest:
+      type: object
+      properties:
+        name: { type: string }
+        relationship: { type: string }
+        is_active: { type: boolean }
+    CreateSplitRuleRequest:
+      type: object
+      required: [name, rule_type, destination_type]
+      properties:
+        name: { type: string }
+        rule_type: { type: string, enum: [percentage, fixed, savings] }
+        destination_type: { type: string, enum: [beneficiary, savings_wallet, internal] }
+        beneficiary_id: { type: string, format: uuid }
+        savings_wallet_id: { type: string, format: uuid }
+        percent: { type: number, example: 10 }
+        fixed_amount_kobo: { type: integer, format: int64 }
+        priority: { type: integer, default: 100 }
+        is_active: { type: boolean, default: true }
+        pay_cycle_frequency: { type: string, enum: [one_off, daily, weekly, monthly], default: monthly }
+        minimum_balance_kobo: { type: integer, format: int64, default: 0 }
+        currency: { type: string, default: NGN }
+    UpdateSplitRuleRequest:
+      type: object
+      properties:
+        name: { type: string }
+        percent: { type: number }
+        fixed_amount_kobo: { type: integer, format: int64 }
+        priority: { type: integer }
+        is_active: { type: boolean }
+        pay_cycle_frequency: { type: string, enum: [one_off, daily, weekly, monthly] }
+        minimum_balance_kobo: { type: integer, format: int64 }
+    PreviewRequest:
+      type: object
+      required: [amount_kobo]
+      properties:
+        amount_kobo: { type: integer, format: int64 }
+        currency: { type: string, default: NGN }
+    ExecuteSplitRequest:
+      type: object
+      required: [amount_kobo]
+      properties:
+        amount_kobo: { type: integer, format: int64 }
+        currency: { type: string, default: NGN }
+        trigger_reference: { type: string }
+        idempotency_key: { type: string }
+    InitializePaymentRequest:
+      type: object
+      required: [amount_kobo]
+      properties:
+        amount_kobo: { type: integer, format: int64 }
+        currency: { type: string, default: NGN }
+        callback_url: { type: string }

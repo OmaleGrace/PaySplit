@@ -1,0 +1,653 @@
+package splitter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/recoding/paysplit/internal/ledger"
+	"github.com/recoding/paysplit/internal/money"
+	"github.com/recoding/paysplit/internal/notify"
+	"github.com/recoding/paysplit/internal/payments"
+)
+
+type Runner struct {
+	pool     *pgxpool.Pool
+	repo     *Repository
+	engine   *Engine
+	ledger   *ledger.Service
+	paystack *payments.PaystackClient
+	notify   *notify.Service
+}
+
+type pendingTransfer struct {
+	ItemID        uuid.UUID
+	TransferID    uuid.UUID
+	BeneficiaryID uuid.UUID
+	AmountKobo    int64
+	Reference     string
+}
+
+func NewRunner(pool *pgxpool.Pool, repo *Repository, engine *Engine, ledgerSvc *ledger.Service, paystack *payments.PaystackClient, notifier *notify.Service) *Runner {
+	return &Runner{pool: pool, repo: repo, engine: engine, ledger: ledgerSvc, paystack: paystack, notify: notifier}
+}
+
+func (r *Runner) ExecuteManual(ctx context.Context, userID uuid.UUID, amountKobo int64, currency, triggerRef, idempotencyKey string) (*SplitRun, error) {
+	if amountKobo <= 0 {
+		return nil, fmt.Errorf("amount_kobo must be greater than zero")
+	}
+	if strings.TrimSpace(currency) == "" {
+		currency = "NGN"
+	}
+	currency = strings.ToUpper(currency)
+	if currency != "NGN" {
+		return nil, fmt.Errorf("only NGN is supported")
+	}
+	if strings.TrimSpace(idempotencyKey) == "" {
+		idempotencyKey = "manual:" + userID.String() + ":" + uuid.New().String()
+	} else {
+		idempotencyKey = "manual:" + userID.String() + ":" + strings.TrimSpace(idempotencyKey)
+	}
+	wallet, err := r.getMainWallet(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return r.execute(ctx, userID, wallet.ID, wallet.LedgerAccountID, amountKobo, currency, "manual", triggerRef, idempotencyKey)
+}
+
+func (r *Runner) ExecuteForDeposit(ctx context.Context, userID uuid.UUID, amountKobo int64, currency, depositReference string) (any, error) {
+	if amountKobo <= 0 {
+		return nil, fmt.Errorf("amount must be greater than zero")
+	}
+	if currency == "" {
+		currency = "NGN"
+	}
+	wallet, err := r.getMainWallet(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	idempotencyKey := "deposit:" + depositReference
+	return r.execute(ctx, userID, wallet.ID, wallet.LedgerAccountID, amountKobo, currency, "webhook", depositReference, idempotencyKey)
+}
+
+type walletRow struct {
+	ID              uuid.UUID
+	UserID          uuid.UUID
+	LedgerAccountID uuid.UUID
+	Currency        string
+}
+
+func (r *Runner) getMainWallet(ctx context.Context, userID uuid.UUID) (*walletRow, error) {
+	w := &walletRow{}
+	err := r.pool.QueryRow(ctx, `SELECT id, user_id, ledger_account_id, currency FROM wallets WHERE user_id=$1 AND type='main' ORDER BY created_at ASC LIMIT 1`, userID).
+		Scan(&w.ID, &w.UserID, &w.LedgerAccountID, &w.Currency)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("main wallet not found for user")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAccountID uuid.UUID, amountKobo int64, currency, triggerType, triggerRef, idempotencyKey string) (*SplitRun, error) {
+	// Idempotency: if run exists, return it.
+	existing, err := r.repo.GetRunByIdempotencyKey(ctx, idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return existing, nil
+	}
+
+	// Lock the user's main wallet row to serialize splits for same source wallet.
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var lockedWalletID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM wallets WHERE id=$1 FOR UPDATE`, walletID).Scan(&lockedWalletID); err != nil {
+		return nil, fmt.Errorf("lock wallet: %w", err)
+	}
+
+	// Re-check idempotency after lock.
+	var existingID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM split_runs WHERE idempotency_key=$1`, idempotencyKey).Scan(&existingID)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		run, _ := r.repo.GetRunByIdempotencyKey(ctx, idempotencyKey)
+		return run, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	rules, err := r.listActiveRulesTx(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	preview, err := r.engine.Compute(amountKobo, rules)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure wallet has sufficient balance for allocations (we leave remainder in wallet).
+	available, err := r.getAccountBalanceTx(ctx, tx, walletLedgerAccountID)
+	if err != nil {
+		return nil, err
+	}
+	if available < preview.AllocatedAmountKobo {
+		return nil, fmt.Errorf("insufficient wallet balance for split allocations: available %s, required %s", money.FormatNGN(money.Kobo(available)), money.FormatNGN(money.Kobo(preview.AllocatedAmountKobo)))
+	}
+
+	run := &SplitRun{
+		UserID: userID, WalletID: walletID, TriggerType: triggerType, TriggerReference: triggerRef,
+		Status: "processing", TotalAmountKobo: amountKobo, AllocatedAmountKobo: preview.AllocatedAmountKobo,
+		RemainderAmountKobo: preview.RemainderAmountKobo, Currency: currency,
+	}
+	err = tx.QueryRow(ctx, `
+		INSERT INTO split_runs (user_id, wallet_id, trigger_type, trigger_reference, idempotency_key, status, total_amount_kobo, allocated_amount_kobo, remainder_amount_kobo, currency, started_at)
+		VALUES ($1,$2,$3,NULLIF($4,''),$5,'processing',$6,$7,$8,$9,NOW())
+		RETURNING id, created_at
+	`, run.UserID, run.WalletID, run.TriggerType, run.TriggerReference, idempotencyKey, run.TotalAmountKobo, run.AllocatedAmountKobo, run.RemainderAmountKobo, run.Currency).
+		Scan(&run.ID, &run.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+
+	// Prepare system accounts.
+	sysClearingID, err := r.getOrCreateSystemAccountTx(ctx, tx, "paystack_clearing", "asset", currency)
+	if err != nil {
+		return nil, err
+	}
+
+	var pending []pendingTransfer
+	runStatus := "completed"
+	var runErrMsg string
+
+	for _, alloc := range preview.Allocations {
+		var itemID uuid.UUID
+		err := tx.QueryRow(ctx, `
+			INSERT INTO split_run_items (split_run_id, rule_id, beneficiary_id, savings_wallet_id, destination_type, amount_kobo, status)
+			VALUES ($1,$2,$3,$4,$5,$6,'pending') RETURNING id
+		`, run.ID, alloc.RuleID, alloc.BeneficiaryID, alloc.SavingsWalletID, alloc.DestinationType, alloc.AmountKobo).Scan(&itemID)
+		if err != nil {
+			return nil, err
+		}
+
+		switch alloc.DestinationType {
+		case DestSavingsWallet:
+			if alloc.SavingsWalletID == nil {
+				return nil, fmt.Errorf("savings allocation missing wallet id")
+			}
+			var savLedgerID uuid.UUID
+			var savUserID uuid.UUID
+			err = tx.QueryRow(ctx, `SELECT user_id, ledger_account_id FROM wallets WHERE id=$1`, *alloc.SavingsWalletID).Scan(&savUserID, &savLedgerID)
+			if err != nil {
+				return nil, fmt.Errorf("lookup savings wallet: %w", err)
+			}
+			if savUserID != userID {
+				return nil, fmt.Errorf("savings wallet does not belong to user")
+			}
+
+			// Post balanced ledger move: debit user main wallet (liability down) / credit savings wallet (liability up)
+			// For liability accounts: debit decreases, credit increases. Moving funds from main to savings:
+			// debit main (decrease) credit savings (increase) is not right for "allocation" if both are user liabilities representing funds owed to user.
+			// Better model: both wallets are asset-like user funds buckets. We used liability accounts; to move between them:
+			// debit savings? No. Simpler: use internal transfer via equity? Easier to treat wallet accounts as asset accounts.
+			// But we created as liability. To keep consistent: transfer from main (debit) to savings (credit) means decrease main liability and increase savings liability - that means money moved from main to savings bucket. Yes.
+			ltxRef := "split_" + run.ID.String() + "_" + itemID.String()
+			_, err = r.postLedgerTx(ctx, tx, ledger.CreateTransactionInput{
+				Reference: ltxRef, Kind: "savings_allocation", Description: "Savings allocation from split rule " + alloc.RuleName,
+				Currency: currency, TotalAmountKobo: alloc.AmountKobo, Status: ledger.TxSuccessful,
+				SourceProvider: "system", SourceReference: run.ID.String(),
+				Metadata: map[string]any{"split_run_id": run.ID, "rule_id": alloc.RuleID, "destination_wallet_id": alloc.SavingsWalletID},
+				Entries: []ledger.EntryInput{
+					{AccountID: walletLedgerAccountID, Direction: ledger.Debit, AmountKobo: alloc.AmountKobo},
+					{AccountID: savLedgerID, Direction: ledger.Credit, AmountKobo: alloc.AmountKobo},
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("post savings ledger: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE split_run_items SET status='success', updated_at=NOW() WHERE id=$1`, itemID); err != nil {
+				return nil, err
+			}
+
+		case DestBeneficiary:
+			if alloc.BeneficiaryID == nil {
+				return nil, fmt.Errorf("beneficiary allocation missing beneficiary id")
+			}
+			// Block disbursements when KYC requirements are not met.
+			verified, tier, kycErr := r.userKYCStatusTx(ctx, tx, userID)
+			if kycErr != nil {
+				return nil, fmt.Errorf("check kyc status: %w", kycErr)
+			}
+			if !verified || tier <= 0 {
+				return nil, fmt.Errorf("KYC verification required before beneficiary disbursements")
+			}
+			// Ensure beneficiary belongs to user and get details
+			var benUserID uuid.UUID
+			var recipientCode, accountName, accountNumber, bankCode string
+			err = tx.QueryRow(ctx, `SELECT user_id, COALESCE(paystack_recipient_code,''), account_name, account_number, bank_code FROM beneficiaries WHERE id=$1`, *alloc.BeneficiaryID).
+				Scan(&benUserID, &recipientCode, &accountName, &accountNumber, &bankCode)
+			if err != nil {
+				return nil, fmt.Errorf("lookup beneficiary: %w", err)
+			}
+			if benUserID != userID {
+				return nil, fmt.Errorf("beneficiary does not belong to user")
+			}
+
+			transferRef := "tr_" + run.ID.String()[:8] + "_" + itemID.String()[:8]
+			transferID := uuid.New()
+			_, err = tx.Exec(ctx, `
+				INSERT INTO transfers (id, user_id, split_run_id, split_run_item_id, beneficiary_id, amount_kobo, currency, reason, status, reference, idempotency_key, paystack_recipient_code)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10,NULLIF($11,''))
+			`, transferID, userID, run.ID, itemID, *alloc.BeneficiaryID, alloc.AmountKobo, currency, "PaySplit allocation: "+alloc.RuleName, transferRef, "split_item:"+itemID.String(), recipientCode)
+			if err != nil {
+				return nil, fmt.Errorf("create transfer record: %w", err)
+			}
+
+			// Move funds to clearing (pending outbound). debit wallet (decrease user bucket), credit clearing (increase payable/clearing).
+			ltxRef := "split_" + run.ID.String() + "_" + itemID.String()
+			ltxID, err := r.postLedgerTx(ctx, tx, ledger.CreateTransactionInput{
+				Reference: ltxRef, Kind: "split_transfer", Description: "Split transfer to beneficiary " + accountName,
+				Currency: currency, TotalAmountKobo: alloc.AmountKobo, Status: ledger.TxPending,
+				SourceProvider: "system", SourceReference: run.ID.String(),
+				Metadata: map[string]any{"split_run_id": run.ID, "rule_id": alloc.RuleID, "beneficiary_id": alloc.BeneficiaryID, "transfer_reference": transferRef},
+				Entries: []ledger.EntryInput{
+					{AccountID: walletLedgerAccountID, Direction: ledger.Debit, AmountKobo: alloc.AmountKobo},
+					{AccountID: sysClearingID, Direction: ledger.Credit, AmountKobo: alloc.AmountKobo},
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("post transfer ledger: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE split_run_items SET ledger_transaction_id=$2, status='processing', updated_at=NOW() WHERE id=$1`, itemID, ltxID); err != nil {
+				return nil, err
+			}
+
+			pending = append(pending, pendingTransfer{ItemID: itemID, TransferID: transferID, BeneficiaryID: *alloc.BeneficiaryID, AmountKobo: alloc.AmountKobo, Reference: transferRef})
+
+		case DestInternal:
+			// Internal reserve: record as successful no-op allocation (funds remain in wallet) but track item.
+			if _, err := tx.Exec(ctx, `UPDATE split_run_items SET status='success', updated_at=NOW() WHERE id=$1`, itemID); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unsupported destination type: %s", alloc.DestinationType)
+		}
+	}
+
+	// Mark run tentative status; transfers may still be pending.
+	if len(pending) > 0 {
+		runStatus = "processing"
+	}
+	if _, err := tx.Exec(ctx, `UPDATE split_runs SET status=$2, error_message=NULLIF($3,''), completed_at=CASE WHEN $2 IN ('completed','partial','failed') THEN NOW() ELSE NULL END, updated_at=NOW() WHERE id=$1`, run.ID, runStatus, runErrMsg); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	// Execute pending Paystack transfers outside DB tx (network calls).
+	for _, p := range pending {
+		if err := r.executeTransfer(ctx, userID, p); err != nil {
+			slog.Error("transfer execution failed", "transfer_id", p.TransferID, "reference", p.Reference, "error", err)
+			// Mark as failed and reverse the reserved funds back to the user's wallet.
+			_, _ = r.pool.Exec(ctx, `UPDATE transfers SET status='failed', failure_reason=$2, updated_at=NOW() WHERE id=$1`, p.TransferID, truncate(err.Error(), 500))
+			_, _ = r.pool.Exec(ctx, `UPDATE split_run_items SET status='failed', error_message=$2, updated_at=NOW() WHERE id=$1`, p.ItemID, truncate(err.Error(), 500))
+			_ = r.reverseFailedTransferByReference(ctx, p.Reference)
+			_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
+			r.notifyTransferFailure(ctx, userID, p.Reference, p.AmountKobo, err.Error())
+			runStatus = "partial"
+		}
+	}
+
+	// Finalize run status
+	finalStatus := "completed"
+	var failedCount, successCount, processingCount int
+	_ = r.pool.QueryRow(ctx, `SELECT 
+		COUNT(*) FILTER (WHERE status='failed'),
+		COUNT(*) FILTER (WHERE status='success'),
+		COUNT(*) FILTER (WHERE status IN ('pending','processing'))
+		FROM split_run_items WHERE split_run_id=$1`, run.ID).Scan(&failedCount, &successCount, &processingCount)
+	if failedCount > 0 && successCount > 0 {
+		finalStatus = "partial"
+	}
+	if failedCount > 0 && successCount == 0 && processingCount == 0 {
+		finalStatus = "failed"
+	}
+	if processingCount > 0 && failedCount == 0 {
+		finalStatus = "processing"
+	}
+	if processingCount > 0 && failedCount > 0 {
+		finalStatus = "partial"
+	}
+	_, _ = r.pool.Exec(ctx, `UPDATE split_runs SET status=$2, completed_at=CASE WHEN $2 IN ('completed','partial','failed') THEN NOW() ELSE completed_at END, updated_at=NOW() WHERE id=$1`, run.ID, finalStatus)
+	run.Status = finalStatus
+
+	// Notify (best-effort)
+	r.notifySplitResult(ctx, userID, run)
+
+	// Refresh run
+	out, err := r.repo.GetRunByIdempotencyKey(ctx, idempotencyKey)
+	if err != nil {
+		return run, nil
+	}
+	if out != nil {
+		return out, nil
+	}
+	return run, nil
+}
+
+func (r *Runner) executeTransfer(ctx context.Context, userID uuid.UUID, p pendingTransfer) error {
+	if r.paystack == nil || r.paystack.SecretKey == "" {
+		return fmt.Errorf("paystack is not configured for transfers")
+	}
+	// Load transfer + beneficiary
+	var recipientCode, accountName, accountNumber, bankCode string
+	var amount int64
+	var currency, reason string
+	err := r.pool.QueryRow(ctx, `
+		SELECT t.amount_kobo, t.currency, COALESCE(t.reason,''), COALESCE(b.paystack_recipient_code,''), b.account_name, b.account_number, b.bank_code
+		FROM transfers t JOIN beneficiaries b ON b.id=t.beneficiary_id
+		WHERE t.id=$1
+	`, p.TransferID).Scan(&amount, &currency, &reason, &recipientCode, &accountName, &accountNumber, &bankCode)
+	if err != nil {
+		return err
+	}
+
+	if recipientCode == "" {
+		recip, err := r.paystack.CreateTransferRecipient(ctx, payments.CreateTransferRecipientRequest{
+			Type: "nuban", Name: accountName, AccountNumber: accountNumber, BankCode: bankCode, Currency: "NGN",
+		})
+		if err != nil {
+			return fmt.Errorf("create transfer recipient: %w", err)
+		}
+		recipientCode = recip.RecipientCode
+		_, _ = r.pool.Exec(ctx, `UPDATE beneficiaries SET paystack_recipient_code=$2 WHERE id=$1`, p.BeneficiaryID, recipientCode)
+		_, _ = r.pool.Exec(ctx, `UPDATE transfers SET paystack_recipient_code=$2 WHERE id=$1`, p.TransferID, recipientCode)
+	}
+
+	resp, err := r.paystack.InitiateTransfer(ctx, payments.InitiateTransferRequest{
+		Source: "balance", Amount: amount, Recipient: recipientCode, Reason: reason, Reference: p.Reference,
+	})
+	if err != nil {
+		return fmt.Errorf("initiate transfer: %w", err)
+	}
+	status := mapPaystackTransferStatus(resp.Status)
+	_, _ = r.pool.Exec(ctx, `UPDATE transfers SET status=$2, paystack_transfer_code=$3, paystack_recipient_code=$4, attempt_count=attempt_count+1, last_attempt_at=NOW(), updated_at=NOW(), provider_response=$5::jsonb WHERE id=$1`,
+		p.TransferID, status, resp.TransferCode, recipientCode, mustJSON(resp))
+	_, _ = r.pool.Exec(ctx, `UPDATE split_run_items SET status=$2, updated_at=NOW() WHERE id=$1`, p.ItemID, status)
+
+	// If transfer succeeded immediately, mark ledger transaction successful.
+	if status == "success" {
+		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='successful', updated_at=NOW() WHERE reference=$1`, "split_"+pItemRunRef(ctx, r.pool, p.ItemID))
+		// Also update by source reference via split_run_item ledger tx
+		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='successful', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
+	}
+	return nil
+}
+
+func pItemRunRef(ctx context.Context, pool *pgxpool.Pool, itemID uuid.UUID) string {
+	var runID uuid.UUID
+	_ = pool.QueryRow(ctx, `SELECT split_run_id FROM split_run_items WHERE id=$1`, itemID).Scan(&runID)
+	return runID.String() + "_" + itemID.String()
+}
+
+func mapPaystackTransferStatus(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "success":
+		return "success"
+	case "failed":
+		return "failed"
+	case "reversed":
+		return "reversed"
+	default:
+		return "processing" // pending/otp/received
+	}
+}
+
+func (r *Runner) ListRunItems(ctx context.Context, runID uuid.UUID) ([]SplitRunItem, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, split_run_id, rule_id, beneficiary_id, savings_wallet_id, destination_type, amount_kobo, status, COALESCE(error_message,''), created_at
+		FROM split_run_items WHERE split_run_id=$1 ORDER BY created_at ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SplitRunItem
+	for rows.Next() {
+		var it SplitRunItem
+		if err := rows.Scan(&it.ID, &it.SplitRunID, &it.RuleID, &it.BeneficiaryID, &it.SavingsWalletID, &it.DestinationType, &it.AmountKobo, &it.Status, &it.ErrorMessage, &it.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (r *Runner) userKYCStatusTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) (bool, int, error) {
+	var tier int
+	var status string
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(tier),0), COALESCE(MAX(CASE WHEN status='verified' THEN 1 ELSE 0 END),0)
+		FROM kyc_records WHERE user_id=$1
+	`, userID).Scan(&tier, &status)
+	if err != nil {
+		return false, 0, err
+	}
+	// status is "1" when any verified record exists
+	return status == "1" && tier > 0, tier, nil
+}
+
+func (r *Runner) reverseFailedTransferByReference(ctx context.Context, transferRef string) error {
+	var amount int64
+	var currency string
+	var walletLedgerAccountID uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT t.amount_kobo, t.currency, w.ledger_account_id
+		FROM transfers t
+		JOIN split_runs sr ON sr.id=t.split_run_id
+		JOIN wallets w ON w.id=sr.wallet_id
+		WHERE t.reference=$1
+	`, transferRef).Scan(&amount, &currency, &walletLedgerAccountID)
+	if err != nil {
+		return err
+	}
+
+	// Ensure system clearing account exists.
+	var clearingID uuid.UUID
+	err = r.pool.QueryRow(ctx, `SELECT id FROM ledger_accounts WHERE user_id IS NULL AND name='paystack_clearing' AND currency=$1`, currency).Scan(&clearingID)
+	if err != nil {
+		return err
+	}
+
+	idem := "reversal:" + transferRef
+	_, err = r.ledger.PostTransaction(ctx, ledger.CreateTransactionInput{
+		Reference:       "rev_" + transferRef,
+		IdempotencyKey:  &idem,
+		Kind:            "reversal",
+		Description:     "Reversal for failed transfer " + transferRef,
+		Currency:        currency,
+		TotalAmountKobo: amount,
+		Status:          ledger.TxSuccessful,
+		SourceProvider:  "system",
+		SourceReference: transferRef,
+		Metadata:        map[string]any{"transfer_reference": transferRef},
+		Entries: []ledger.EntryInput{
+			{AccountID: clearingID, Direction: ledger.Debit, AmountKobo: amount},
+			{AccountID: walletLedgerAccountID, Direction: ledger.Credit, AmountKobo: amount},
+		},
+	})
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *Runner) getOrCreateSystemAccountTx(ctx context.Context, tx pgx.Tx, name, accountType, currency string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM ledger_accounts WHERE user_id IS NULL AND name=$1 AND currency=$2`, name, currency).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO ledger_accounts (user_id, name, account_type, currency, is_system) VALUES (NULL,$1,$2,$3,TRUE) RETURNING id`, name, accountType, currency).Scan(&id)
+	return id, err
+}
+
+func (r *Runner) postLedgerTx(ctx context.Context, tx pgx.Tx, in ledger.CreateTransactionInput) (uuid.UUID, error) {
+	// Minimal inline posting within existing tx (keeps atomic with split run creation).
+	if len(in.Entries) == 0 {
+		return uuid.Nil, fmt.Errorf("no entries")
+	}
+	var debit, credit int64
+	for _, e := range in.Entries {
+		if e.AmountKobo <= 0 {
+			return uuid.Nil, fmt.Errorf("invalid entry amount")
+		}
+		if e.Direction == ledger.Debit {
+			debit += e.AmountKobo
+		} else if e.Direction == ledger.Credit {
+			credit += e.AmountKobo
+		} else {
+			return uuid.Nil, fmt.Errorf("invalid direction")
+		}
+	}
+	if debit != credit {
+		return uuid.Nil, fmt.Errorf("unbalanced ledger entries")
+	}
+	meta, _ := json.Marshal(in.Metadata)
+	if in.Currency == "" {
+		in.Currency = "NGN"
+	}
+	if in.Status == "" {
+		in.Status = ledger.TxSuccessful
+	}
+	if in.Reference == "" {
+		in.Reference = "ltx_" + uuid.New().String()
+	}
+	var txID uuid.UUID
+	err := tx.QueryRow(ctx, `
+		INSERT INTO ledger_transactions (reference, idempotency_key, kind, description, status, currency, total_amount_kobo, metadata, source_provider, source_reference)
+		VALUES ($1,NULLIF($2,''),$3,NULLIF($4,''),$5,$6,$7,$8::jsonb,NULLIF($9,''),NULLIF($10,''))
+		RETURNING id
+	`, in.Reference, strPtr(in.IdempotencyKey), in.Kind, in.Description, in.Status, in.Currency, in.TotalAmountKobo, nullJSON(meta), in.SourceProvider, in.SourceReference).Scan(&txID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	for _, e := range in.Entries {
+		if _, err := tx.Exec(ctx, `INSERT INTO ledger_entries (ledger_transaction_id, account_id, direction, amount_kobo) VALUES ($1,$2,$3,$4)`, txID, e.AccountID, e.Direction, e.AmountKobo); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	return txID, nil
+}
+
+func (r *Runner) getAccountBalanceTx(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64, error) {
+	var acctType string
+	if err := tx.QueryRow(ctx, `SELECT account_type FROM ledger_accounts WHERE id=$1`, accountID).Scan(&acctType); err != nil {
+		return 0, err
+	}
+	var bal int64
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(CASE
+			WHEN direction='debit' AND $2 IN ('asset','expense') THEN amount_kobo
+			WHEN direction='credit' AND $2 IN ('asset','expense') THEN -amount_kobo
+			WHEN direction='credit' AND $2 IN ('liability','equity','revenue') THEN amount_kobo
+			WHEN direction='debit' AND $2 IN ('liability','equity','revenue') THEN -amount_kobo
+			ELSE 0 END), 0)
+		FROM ledger_entries e JOIN ledger_transactions t ON t.id=e.ledger_transaction_id
+		WHERE e.account_id=$1 AND t.status IN ('pending','successful')
+	`, accountID, acctType).Scan(&bal)
+	return bal, err
+}
+
+func (r *Runner) listActiveRulesTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) ([]SplitRule, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, user_id, name, rule_type, destination_type, beneficiary_id, savings_wallet_id, percent_bps, fixed_amount_kobo, priority, is_active, pay_cycle_frequency, minimum_balance_kobo, currency, created_at, updated_at
+		FROM split_rules WHERE user_id=$1 AND is_active=TRUE ORDER BY priority ASC, created_at ASC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SplitRule
+	for rows.Next() {
+		var rule SplitRule
+		if err := rows.Scan(&rule.ID, &rule.UserID, &rule.Name, &rule.RuleType, &rule.DestinationType, &rule.BeneficiaryID, &rule.SavingsWalletID, &rule.PercentBPS, &rule.FixedAmountKobo, &rule.Priority, &rule.IsActive, &rule.PayCycleFrequency, &rule.MinimumBalanceKobo, &rule.Currency, &rule.CreatedAt, &rule.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rule)
+	}
+	return out, rows.Err()
+}
+
+func (r *Runner) notifySplitResult(ctx context.Context, userID uuid.UUID, run *SplitRun) {
+	if r.notify == nil {
+		return
+	}
+	var email string
+	_ = r.pool.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, userID).Scan(&email)
+	title := "PaySplit: split execution " + run.Status
+	body := fmt.Sprintf("Your split run %s completed with status %s. Allocated %s of %s.", run.ID, run.Status, money.FormatNGN(money.Kobo(run.AllocatedAmountKobo)), money.FormatNGN(money.Kobo(run.TotalAmountKobo)))
+	notifType := "split.completed"
+	if run.Status == "failed" || run.Status == "partial" {
+		notifType = "split.failed"
+		title = "PaySplit: split execution needs attention"
+		body = fmt.Sprintf("Your split run %s finished with status %s. Allocated %s of %s. Please review failed transfers.", run.ID, run.Status, money.FormatNGN(money.Kobo(run.AllocatedAmountKobo)), money.FormatNGN(money.Kobo(run.TotalAmountKobo)))
+	}
+	r.notify.Send(ctx, userID, notify.ChannelEmail, notifType, title, body, map[string]any{"split_run_id": run.ID, "status": run.Status}, email)
+	r.notify.Send(ctx, userID, notify.ChannelInApp, notifType, title, body, map[string]any{"split_run_id": run.ID, "status": run.Status}, "")
+}
+
+func (r *Runner) notifyTransferFailure(ctx context.Context, userID uuid.UUID, reference string, amountKobo int64, reason string) {
+	if r.notify == nil {
+		return
+	}
+	var email string
+	_ = r.pool.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, userID).Scan(&email)
+	title := "PaySplit: transfer failed"
+	body := fmt.Sprintf("Transfer %s for %s failed. Reason: %s. Reserved funds were reversed to your wallet.", reference, money.FormatNGN(money.Kobo(amountKobo)), truncate(reason, 200))
+	data := map[string]any{"reference": reference, "amount_kobo": amountKobo, "reason": truncate(reason, 200)}
+	r.notify.Send(ctx, userID, notify.ChannelEmail, "transfer.failed", title, body, data, email)
+	r.notify.Send(ctx, userID, notify.ChannelInApp, "transfer.failed", title, body, data, "")
+}
+
+func strPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+func nullJSON(b []byte) any {
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	return string(b)
+}
+func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}

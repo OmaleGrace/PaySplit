@@ -1,1 +1,29 @@
+# Binaries
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Env
 .env
+.env.local
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# Coverage
+coverage.out
+coverage.html
+
+# Local environment secrets
+.env
+.env.*
+!.env.example

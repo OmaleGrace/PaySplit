@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: paysplit-api
+    env: go
+    plan: free
+    buildCommand: go build -o bin/paysplit ./cmd/api
+    startCommand: ./bin/paysplit
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PORT
+        value: 8080
+      - key: APP_BASE_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false
+      - key: DOJAH_APP_ID
+        sync: false
+      - key: DOJAH_SECRET_KEY
+        sync: false
+      - key: EMAIL_PROVIDER
+        value: noop
+      - key: CORS_ALLOWED_ORIGINS
+        value: "*"
