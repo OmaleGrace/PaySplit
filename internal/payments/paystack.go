@@ -29,6 +29,17 @@ func NewPaystackClient(secretKey, baseURL string) *PaystackClient {
 	}
 }
 
+// APIError preserves the provider HTTP status so callers can distinguish
+// definitive request rejections from ambiguous network/server failures.
+type APIError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("paystack: %s (HTTP %d)", e.Message, e.StatusCode)
+}
+
 type paystackEnvelope struct {
 	Status  bool            `json:"status"`
 	Message string          `json:"message"`
@@ -73,7 +84,7 @@ func (c *PaystackClient) do(ctx context.Context, method, path string, body any, 
 		if msg == "" {
 			msg = fmt.Sprintf("status %d", resp.StatusCode)
 		}
-		return fmt.Errorf("paystack: %s", msg)
+		return &APIError{StatusCode: resp.StatusCode, Message: msg}
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {

@@ -336,12 +336,12 @@ func TestStrongerVerificationIsNeverDowngraded(t *testing.T) {
 	m := newMock(t)
 	m.handler = hostedHandler(m, completedWith("face_mismatch", ""))
 	svc, st, uid := newTestService(t, m, Options{})
-	st.records[recKey(uid, "nin")] = &Record{ID: uuid.New(), UserID: uid, Provider: "dojah", VerificationType: "nin", Status: StatusVerified, Tier: 1}
+	st.records[recKey(uid, "nin")] = &Record{ID: uuid.New(), UserID: uid, Provider: "bytid", VerificationType: "nin", Status: StatusVerified, Tier: 1}
 	sess := startedSession(t, svc, uid)
 	if _, err := svc.GetSession(context.Background(), uid, sess.ID); err != nil {
 		t.Fatal(err)
 	}
-	if rec := st.record(uid, "nin"); rec.Status != StatusVerified || rec.Tier != 1 || rec.Provider != "dojah" {
+	if rec := st.record(uid, "nin"); rec.Status != StatusVerified || rec.Tier != 1 || rec.Provider != "bytid" {
 		t.Fatalf("a failed attempt overwrote an existing verification: %+v", rec)
 	}
 }

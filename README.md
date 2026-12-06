@@ -7,18 +7,28 @@ This repository implements the PaySplit Talent Nation Backend Engineer assessmen
 ## What’s implemented
 
 - **Auth**: register/login, Argon2id password hashing, JWT access + refresh tokens, refresh rotation, logout (session revocation), forgot/reset password, email verification.
-- **KYC (Bytid)**: NIN/BVN lookup, hosted verification sessions with liveness + face match, signed webhooks, verification status/history, tiered transaction limits, disbursement blocking when not verified.
+- **KYC (Bytid)**: NIN/BVN lookup, hosted verification sessions with liveness + face match, signed webhooks, verification status/history, and enforced tier-based single-transfer and rolling 24-hour disbursement limits.
 - **Wallets**: main + savings wallets, ledger-derived balances, wallet transaction history, and rename/freeze/reactivate/close lifecycle controls.
 - **Beneficiaries**: CRUD, bank account resolution via Paystack, transfer recipient creation (Paystack).
 - **Split rules**: monthly percentage/fixed/savings rules, deterministic priority, one rule per beneficiary/savings wallet, ownership validation, preview, and all-or-nothing insufficient-balance handling. Percentage rules use the original salary amount as their base.
 - **Split execution**: manual execution with mandatory idempotency keys and automatic execution after verified Paystack test-mode pay-ins. Expected payday is informational and never triggers an allocation by itself.
-- **Financial ledger**: double-entry ledger entries, immutable ledger entries, balanced postings, unique references, pending/success/failed statuses, reversal on failed transfers.
+- **Financial ledger**: double-entry ledger entries, immutable ledger entries, balanced postings, unique references, pending/success/failed statuses, and reversals only after definitive provider rejection or confirmed failure.
 - **Paystack (test mode)**: transaction initialize/verify, webhook signature verification, transfer recipient creation, transfers, transfer status updates via webhooks.
 - **Notifications**: in-app + transactional email notifications (Brevo/SMTP/Resend/noop), authenticated inbox listing, and read/unread controls. Best-effort delivery never interrupts financial transactions.
 - **Admin API**: database-authorised admin access, overview metrics, searchable/paginated user list, masked salary-account details, and salary pay-in history.
 - **Salary profile**: expected payday management and a salary-account status endpoint; account details remain explicitly unprovisioned until a provider confirms them.
 - **Security**: input validation, auth middleware, rate limiting, CORS, request IDs, safe errors, webhook signature verification, SQL parameterization (pgx).
 - **Docs**: OpenAPI spec, Postman collection, design/tool-choice docs, curl examples.
+
+
+
+### Disbursement safety rules
+
+- Tier 1 permits up to **₦200,000 per transfer** and **₦500,000 over a rolling 24-hour window**.
+- Tier 2 permits up to **₦2,000,000 per transfer** and **₦5,000,000 over a rolling 24-hour window**.
+- Pending, processing, and successful transfers count toward the rolling daily limit; failed/reversed transfers do not.
+- Unverified users may still receive savings-wallet allocations. Beneficiary rules are recorded as skipped until KYC is verified.
+- A transfer request with an ambiguous outcome is never automatically refunded or re-submitted. The original Paystack reference is reconciled first.
 
 ## Tech stack
 
@@ -166,7 +176,7 @@ You can use your existing Paystack test credentials via environment variables (n
 
 **Safety/behavior:**
 - **Never use live credentials.** The app rejects keys starting with `sk_live_`.
-- Transfers require Paystack test transfers to be enabled/funded on your account. If a transfer fails, the transfer is marked failed and reserved funds are reversed in-ledger (no silent money loss).
+- Transfers require Paystack test transfers to be enabled/funded on your account. Definitive Paystack request rejections can be reversed; network errors, timeouts, rate limits, conflicts, and server errors remain `processing` with funds reserved until the reconciliation worker verifies the original reference. The worker never initiates a second transfer.
 - The Paystack integration supports one-time test-mode pay-ins and verified webhooks, plus a customer-linked DVA provisioning request. DVA creation is provider/account dependent: Paystack documents availability for businesses that have completed its go-live process, and test accounts use `test-bank`. The endpoint reports pending/failed rather than inventing account details when Paystack does not confirm assignment. Provider requests left in an uncertain state require manual provider-side reconciliation; they are not automatically resubmitted.
 
 ### Bytid (KYC: NIN/BVN, liveness, face match)

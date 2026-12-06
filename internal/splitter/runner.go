@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/recoding/paysplit/internal/kyc"
 	"github.com/recoding/paysplit/internal/ledger"
 	"github.com/recoding/paysplit/internal/money"
 	"github.com/recoding/paysplit/internal/notify"
@@ -143,6 +144,54 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	if err != nil {
 		return nil, err
 	}
+	// Apply KYC tier policy to beneficiary disbursements only. Restricted
+	// beneficiary rules are persisted as skipped items; savings allocations
+	// continue normally.
+	verified, tier, err := r.userKYCStatusTx(ctx, tx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("check kyc status: %w", err)
+	}
+	dailyLimit, singleLimit := kyc.LimitsForTier(tier)
+	var usedToday int64
+	if verified && tier > 0 {
+		err = tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_kobo),0) FROM transfers
+			WHERE user_id=$1 AND created_at >= NOW() - INTERVAL '24 hours'
+			  AND status IN ('pending','processing','success')`, userID).Scan(&usedToday)
+		if err != nil {
+			return nil, fmt.Errorf("load daily transfer usage: %w", err)
+		}
+	}
+	dailyRemaining := dailyLimit - usedToday
+	if dailyRemaining < 0 {
+		dailyRemaining = 0
+	}
+	filteredRules := make([]SplitRule, 0, len(rules))
+	var policySkipped []SkippedAllocation
+	for _, rule := range rules {
+		if rule.DestinationType != DestBeneficiary {
+			filteredRules = append(filteredRules, rule)
+			continue
+		}
+		reason := ""
+		requested := requestedRuleAmountKobo(amountKobo, rule)
+		switch {
+		case !verified || tier <= 0:
+			reason = "KYC verification required before beneficiary disbursements"
+		case requested <= 0:
+			reason = "beneficiary rule has an invalid amount"
+		case requested > singleLimit:
+			reason = fmt.Sprintf("requested amount exceeds KYC single-transfer limit of %d kobo", singleLimit)
+		case requested > dailyRemaining:
+			reason = fmt.Sprintf("requested amount exceeds remaining KYC daily limit of %d kobo", dailyRemaining)
+		}
+		if reason != "" {
+			policySkipped = append(policySkipped, SkippedAllocation{RuleID: rule.ID, RuleName: rule.Name, RequestedAmountKobo: requested, Reason: reason})
+			continue
+		}
+		dailyRemaining -= requested
+		filteredRules = append(filteredRules, rule)
+	}
+	rules = filteredRules
 	// Percentages use the original confirmed salary amount; available funds only
 	// determine whether each priority-ordered rule can be fully funded.
 	available, err := r.getAccountBalanceTx(ctx, tx, walletLedgerAccountID)
@@ -155,6 +204,10 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	preview, err := r.engine.ComputeWithAvailable(amountKobo, available, rules)
 	if err != nil {
 		return nil, err
+	}
+	preview.SkippedAllocations = append(preview.SkippedAllocations, policySkipped...)
+	for _, skipped := range policySkipped {
+		preview.Warnings = append(preview.Warnings, fmt.Sprintf("rule '%s' skipped: %s", skipped.RuleName, skipped.Reason))
 	}
 
 	run := &SplitRun{
@@ -247,14 +300,6 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 			if alloc.BeneficiaryID == nil {
 				return nil, fmt.Errorf("beneficiary allocation missing beneficiary id")
 			}
-			// Block disbursements when KYC requirements are not met.
-			verified, tier, kycErr := r.userKYCStatusTx(ctx, tx, userID)
-			if kycErr != nil {
-				return nil, fmt.Errorf("check kyc status: %w", kycErr)
-			}
-			if !verified || tier <= 0 {
-				return nil, fmt.Errorf("KYC verification required before beneficiary disbursements")
-			}
 			// Ensure beneficiary belongs to user and get details
 			var benUserID uuid.UUID
 			var recipientCode, accountName, accountNumber, bankCode string
@@ -322,14 +367,25 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	// Execute pending Paystack transfers outside DB tx (network calls).
 	for _, p := range pending {
 		if err := r.executeTransfer(ctx, userID, p); err != nil {
-			slog.Error("transfer execution failed", "transfer_id", p.TransferID, "reference", p.Reference, "error", err)
-			// Mark as failed and reverse the reserved funds back to the user's wallet.
-			_, _ = r.pool.Exec(ctx, `UPDATE transfers SET status='failed', failure_reason=$2, updated_at=NOW() WHERE id=$1`, p.TransferID, truncate(err.Error(), 500))
-			_, _ = r.pool.Exec(ctx, `UPDATE split_run_items SET status='failed', error_message=$2, updated_at=NOW() WHERE id=$1`, p.ItemID, truncate(err.Error(), 500))
-			_ = r.reverseFailedTransferByReference(ctx, p.Reference)
-			_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
-			r.notifyTransferFailure(ctx, userID, p.Reference, p.AmountKobo, err.Error())
-			runStatus = "partial"
+			slog.Error("transfer execution failed; outcome requires reconciliation", "transfer_id", p.TransferID, "reference", p.Reference, "error", err)
+			if isDefinitiveTransferRejection(err) {
+				// Only a provider HTTP rejection known to mean the transfer was not
+				// accepted is safe to reverse immediately. Timeouts, 5xx, 408, 409,
+				// 429, and local/network errors remain processing.
+				_, _ = r.pool.Exec(ctx, `UPDATE transfers SET status='failed', failure_reason=$2, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, p.TransferID, truncate(err.Error(), 500))
+				_, _ = r.pool.Exec(ctx, `UPDATE split_run_items SET status='failed', error_message=$2, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, p.ItemID, truncate(err.Error(), 500))
+				if revErr := r.reverseFailedTransferByReference(ctx, p.Reference); revErr != nil {
+					slog.Error("definitively rejected transfer reversal failed", "reference", p.Reference, "error", revErr)
+				} else {
+					_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, p.ItemID)
+					r.notifyTransferFailure(ctx, userID, p.Reference, p.AmountKobo, err.Error())
+				}
+			} else {
+				// Preserve the reservation. The reconciliation worker queries
+				// Paystack by the original reference; it must not initiate a new transfer.
+				_, _ = r.pool.Exec(ctx, `UPDATE transfers SET status='processing', failure_reason=$2, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, p.TransferID, truncate(err.Error(), 500))
+				_, _ = r.pool.Exec(ctx, `UPDATE split_run_items SET status='processing', error_message=$2, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, p.ItemID, truncate(err.Error(), 500))
+			}
 		}
 	}
 
@@ -426,6 +482,36 @@ func pItemRunRef(ctx context.Context, pool *pgxpool.Pool, itemID uuid.UUID) stri
 	var runID uuid.UUID
 	_ = pool.QueryRow(ctx, `SELECT split_run_id FROM split_run_items WHERE id=$1`, itemID).Scan(&runID)
 	return runID.String() + "_" + itemID.String()
+}
+
+func requestedRuleAmountKobo(total int64, rule SplitRule) int64 {
+	switch rule.RuleType {
+	case RulePercentage:
+		if rule.PercentBPS == nil || *rule.PercentBPS <= 0 {
+			return 0
+		}
+		return int64(money.MulPercent(money.Kobo(total), int64(*rule.PercentBPS)))
+	case RuleFixed, RuleSavings:
+		if rule.FixedAmountKobo == nil {
+			return 0
+		}
+		return *rule.FixedAmountKobo
+	default:
+		return 0
+	}
+}
+
+func isDefinitiveTransferRejection(err error) bool {
+	var apiErr *payments.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case 400, 401, 403, 422:
+		return true
+	default:
+		return false
+	}
 }
 
 func mapPaystackTransferStatus(s string) string {

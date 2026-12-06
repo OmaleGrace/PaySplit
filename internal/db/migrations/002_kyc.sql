@@ -4,7 +4,7 @@ CREATE TYPE kyc_status AS ENUM ('pending', 'verified', 'failed', 'rejected');
 CREATE TABLE IF NOT EXISTS kyc_records (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL DEFAULT 'dojah',
+    provider TEXT NOT NULL DEFAULT 'bytid',
     verification_type TEXT NOT NULL, -- nin | bvn
     id_number_hash TEXT NOT NULL,
     id_number_last4 TEXT NOT NULL,
