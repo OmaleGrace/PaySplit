@@ -12,8 +12,21 @@ type Engine struct{}
 func NewEngine() *Engine { return &Engine{} }
 
 func (e *Engine) Compute(totalKobo int64, rules []SplitRule) (*PreviewResponse, error) {
+	return e.ComputeWithAvailable(totalKobo, totalKobo, rules)
+}
+
+// ComputeWithAvailable calculates percentages from the original salary amount,
+// while enforcing the actually available balance as the allocation ceiling.
+// A rule is all-or-nothing: it is skipped rather than partially funded.
+func (e *Engine) ComputeWithAvailable(totalKobo, availableKobo int64, rules []SplitRule) (*PreviewResponse, error) {
 	if totalKobo <= 0 {
 		return nil, fmt.Errorf("amount must be greater than zero")
+	}
+	if availableKobo < 0 {
+		return nil, fmt.Errorf("available amount cannot be negative")
+	}
+	if availableKobo > totalKobo {
+		availableKobo = totalKobo
 	}
 	// Copy and sort by priority asc, then created_at asc (already in query but keep deterministic).
 	sorted := make([]SplitRule, 0, len(rules))
@@ -35,10 +48,13 @@ func (e *Engine) Compute(totalKobo int64, rules []SplitRule) (*PreviewResponse, 
 		Allocations:     []Allocation{},
 	}
 	remaining := totalKobo
+	availableRemaining := availableKobo
 
 	for _, r := range sorted {
 		if r.MinimumBalanceKobo > 0 && totalKobo < r.MinimumBalanceKobo {
-			resp.Warnings = append(resp.Warnings, fmt.Sprintf("rule '%s' skipped: minimum balance not met", r.Name))
+			reason := "minimum balance not met"
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("rule '%s' skipped: %s", r.Name, reason))
+			resp.SkippedAllocations = append(resp.SkippedAllocations, SkippedAllocation{RuleID: r.ID, RuleName: r.Name, Reason: reason})
 			continue
 		}
 		var amount int64
@@ -60,11 +76,14 @@ func (e *Engine) Compute(totalKobo int64, rules []SplitRule) (*PreviewResponse, 
 		if amount <= 0 {
 			continue
 		}
-		if amount > remaining {
-			// Do not over-allocate. Skip and warn (priority-based).
-			resp.Warnings = append(resp.Warnings, fmt.Sprintf("rule '%s' skipped: insufficient remaining balance", r.Name))
+		if amount > availableRemaining {
+			// Fixed and percentage rules are never partially funded.
+			reason := fmt.Sprintf("insufficient available balance: requested %d kobo, available %d kobo", amount, availableRemaining)
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("rule '%s' skipped: %s", r.Name, reason))
+			resp.SkippedAllocations = append(resp.SkippedAllocations, SkippedAllocation{RuleID: r.ID, RuleName: r.Name, RequestedAmountKobo: amount, Reason: reason})
 			continue
 		}
+		availableRemaining -= amount
 		remaining -= amount
 		resp.AllocatedAmountKobo += amount
 		resp.Allocations = append(resp.Allocations, Allocation{

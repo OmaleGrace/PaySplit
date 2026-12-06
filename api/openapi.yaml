@@ -19,6 +19,9 @@ tags:
   - name: Splits
   - name: Transactions
   - name: Payments
+  - name: Salary
+  - name: Notifications
+  - name: Admin
   - name: Webhooks
 paths:
   /health:
@@ -153,7 +156,7 @@ paths:
   /kyc/verify:
     post:
       tags: [KYC]
-      summary: Submit KYC verification (NIN/BVN) via Dojah sandbox
+      summary: Verify a NIN/BVN with Bytid (tier 1 when the supplied names match the registry record)
       requestBody:
         required: true
         content:
@@ -174,6 +177,40 @@ paths:
       summary: Get KYC verification history
       responses:
         '200': { description: OK }
+  /kyc/sessions:
+    post:
+      tags: [KYC]
+      summary: Start (or resume) a hosted Bytid verification (liveness + face match)
+      description: >
+        Creates a Bytid hosted verification link. A user has at most one open session; calling again
+        returns it (200). The customer opens `session.verification_url`. The result arrives by signed
+        webhook and/or by polling `GET /kyc/sessions/{id}`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KYCStartSessionRequest'
+      responses:
+        '200': { description: Existing open session returned }
+        '201': { description: Session created }
+        '400': { description: Invalid request }
+        '401': { description: Unauthorized }
+        '502': { description: Identity provider error }
+        '503': { description: Identity provider not configured or unavailable }
+  /kyc/sessions/{id}:
+    get:
+      tags: [KYC]
+      summary: Get one of your verification sessions (pending sessions are refreshed from Bytid)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: OK }
+        '401': { description: Unauthorized }
+        '404': { description: Not found (also returned for other users' sessions) }
   /wallets:
     get:
       tags: [Wallets]
@@ -199,6 +236,24 @@ paths:
         - $ref: '#/components/parameters/IdParam'
       responses:
         '200': { description: OK }
+    patch:
+      tags: [Wallets]
+      summary: Rename, freeze, reactivate, or close a wallet
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                status: { type: string, enum: [active, frozen, closed] }
+      responses:
+        '200': { description: Updated }
+        '400': { description: Invalid state transition }
+        '404': { description: Not found }
   /wallets/{id}/transactions:
     get:
       tags: [Wallets]
@@ -330,6 +385,12 @@ paths:
     post:
       tags: [Splits]
       summary: Execute split manually
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, maxLength: 200 }
+          description: Required if idempotency_key is not supplied in the JSON body.
       requestBody:
         required: true
         content:
@@ -380,6 +441,19 @@ paths:
             text/csv:
               schema:
                 type: string
+  /transactions/statement.pdf:
+    get:
+      tags: [Transactions]
+      summary: Download a PDF account statement
+      parameters:
+        - in: query
+          name: from
+          schema: { type: string, format: date-time }
+        - in: query
+          name: to
+          schema: { type: string, format: date-time }
+      responses:
+        '200': { description: PDF statement, content: { application/pdf: { schema: { type: string, format: binary } } } }
   /transactions/{id}:
     get:
       tags: [Transactions]
@@ -419,6 +493,27 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: OK }
+  /webhooks/bytid:
+    post:
+      tags: [Webhooks]
+      summary: Bytid webhook (HMAC-SHA256 signature verified; result re-fetched from Bytid)
+      description: >
+        Requires header `Bytid-Signature: t=<unix>,v1=<hex>` where v1 = HMAC-SHA256("<t>.<raw body>")
+        keyed with `BYTID_WEBHOOK_SECRET`. Invalid or older-than-5-minutes signatures get 401.
+        Duplicate event ids are acknowledged with `{"status":"duplicate"}`. A 5xx means "retry later".
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200': { description: 'Acknowledged (processed, ignored or duplicate)' }
+        '400': { description: Malformed event }
+        '401': { description: Invalid signature }
+        '500': { description: Processing failed; Bytid will retry }
+        '503': { description: Webhook secret not configured }
   /webhooks/paystack:
     post:
       tags: [Webhooks]
@@ -432,6 +527,193 @@ paths:
               type: object
       responses:
         '200': { description: OK }
+  /salary/account:
+    get:
+      tags: [Salary]
+      summary: Get salary account status and expected payday
+      responses:
+        '200': { description: Account details are masked; unprovisioned accounts are reported honestly }
+  /salary/account/provision:
+    post:
+      tags: [Salary]
+      summary: Request a Paystack dedicated salary account (requires explicit consent and verified KYC)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consent]
+              properties:
+                consent: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: Dedicated account provisioned }
+        '202': { description: Provider request is pending; duplicate requests are not submitted }
+        '403': { description: KYC or adult-eligibility check failed }
+        '502': { description: Provider rejected or could not confirm provisioning }
+        '503': { description: Paystack not configured }
+  /salary/expected-payday:
+    put:
+      tags: [Salary]
+      summary: Set informational expected payday (1-31)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_payday: { type: integer, minimum: 1, maximum: 31, nullable: true }
+      responses:
+        '200': { description: Updated }
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: List in-app notifications
+      responses:
+        '200': { description: OK }
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark all notifications as read
+      responses:
+        '200': { description: Updated count }
+  /notifications/{id}/read:
+    post:
+      tags: [Notifications]
+      summary: Mark one notification as read
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: Updated }
+        '404': { description: Not found }
+  /admin/overview:
+    get:
+      tags: [Admin]
+      summary: Admin overview metrics
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Search and paginate users
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string }
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+  /admin/users/{id}:
+    get:
+      tags: [Admin]
+      summary: Get user details and masked salary account status
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+        '404': { description: Not found }
+  /admin/salary-payins:
+    get:
+      tags: [Admin]
+      summary: List confirmed and pending salary pay-ins
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+  /admin/me:
+    get:
+      tags: [Admin]
+      summary: Signed-in administrator profile
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+    patch:
+      tags: [Admin]
+      summary: Update administrator name and/or phone (audited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                full_name: { type: string, minLength: 2, maxLength: 100 }
+                phone: { type: string }
+      responses:
+        '200': { description: Updated profile }
+        '400': { description: Validation error }
+        '403': { description: Admin role required }
+  /admin/payins:
+    post:
+      tags: [Admin]
+      summary: Initiate a sandbox salary pay-in for a verified user
+      description: >
+        Only users who are KYC-verified AND have an active salary account are eligible (422 otherwise).
+        Starts a Paystack test-mode transaction; nothing is credited until the signed provider webhook
+        confirms it, at which point the normal salary-split flow runs. Send an Idempotency-Key header to
+        make retries safe (the original run is returned).
+      parameters:
+        - { name: Idempotency-Key, in: header, required: false, schema: { type: string, maxLength: 120 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, amount_kobo]
+              properties:
+                user_id: { type: string, format: uuid }
+                amount_kobo: { type: integer, format: int64, minimum: 10000, maximum: 1000000000 }
+      responses:
+        '201': { description: Run created (status initiated); open authorization_url to complete the test payment }
+        '200': { description: Idempotent replay of an existing run }
+        '400': { description: Validation error }
+        '403': { description: Admin role required }
+        '404': { description: User not found }
+        '422': { description: User not eligible (unverified or no active salary account) }
+        '502': { description: Payment provider error }
+    get:
+      tags: [Admin]
+      summary: History of admin-initiated pay-in runs
+      parameters:
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+  /admin/payins/{id}:
+    get:
+      tags: [Admin]
+      summary: One pay-in run with the per-rule split breakdown (requested/allocated, skip reasons)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200': { description: OK }
+        '403': { description: Admin role required }
+        '404': { description: Not found }
+  /auth/change-password:
+    post:
+      tags: [Auth]
+      summary: Change password (customers and admins); revokes all sessions
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 8, maxLength: 128 }
+      responses:
+        '200': { description: Changed; sign in again }
+        '400': { description: New password too weak }
+        '401': { description: Current password incorrect }
+        '429': { description: Rate limited }
 components:
   securitySchemes:
     bearerAuth:
@@ -491,14 +773,38 @@ components:
             refresh_token: { type: string }
             token_type: { type: string }
             expires_in: { type: integer }
+    KYCStartSessionRequest:
+      type: object
+      properties:
+        id_types:
+          type: array
+          items: { type: string, enum: [nin, bvn] }
+          description: Defaults to both.
+    KYCSession:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, verified, rejected, failed, expired] }
+        outcome: { type: string, description: 'Bytid outcome, e.g. verified, face_mismatch, liveness_failed' }
+        id_types: { type: array, items: { type: string } }
+        id_type: { type: string }
+        id_number_masked: { type: string }
+        face_match_status: { type: string }
+        face_match_score: { type: integer }
+        liveness_status: { type: string }
+        verification_url: { type: string, description: 'Only while pending, only for the owner' }
+        tier_granted: { type: integer }
+        failure_reason: { type: string }
+        expires_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
     KYCVerifyRequest:
       type: object
       required: [type, id_number]
       properties:
         type: { type: string, enum: [nin, bvn] }
         id_number: { type: string }
-        first_name: { type: string }
-        last_name: { type: string }
+        first_name: { type: string, description: Required }
+        last_name: { type: string, description: Required }
         date_of_birth: { type: string, format: date }
     CreateWalletRequest:
       type: object
@@ -536,7 +842,7 @@ components:
         fixed_amount_kobo: { type: integer, format: int64 }
         priority: { type: integer, default: 100 }
         is_active: { type: boolean, default: true }
-        pay_cycle_frequency: { type: string, enum: [one_off, daily, weekly, monthly], default: monthly }
+        pay_cycle_frequency: { type: string, enum: [monthly], default: monthly }
         minimum_balance_kobo: { type: integer, format: int64, default: 0 }
         currency: { type: string, default: NGN }
     UpdateSplitRuleRequest:
@@ -547,7 +853,7 @@ components:
         fixed_amount_kobo: { type: integer, format: int64 }
         priority: { type: integer }
         is_active: { type: boolean }
-        pay_cycle_frequency: { type: string, enum: [one_off, daily, weekly, monthly] }
+        pay_cycle_frequency: { type: string, enum: [monthly] }
         minimum_balance_kobo: { type: integer, format: int64 }
     PreviewRequest:
       type: object
@@ -557,7 +863,7 @@ components:
         currency: { type: string, default: NGN }
     ExecuteSplitRequest:
       type: object
-      required: [amount_kobo]
+      required: [amount_kobo, idempotency_key]
       properties:
         amount_kobo: { type: integer, format: int64 }
         currency: { type: string, default: NGN }

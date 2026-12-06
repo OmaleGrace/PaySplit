@@ -37,10 +37,8 @@ func (s *Service) CreateRule(ctx context.Context, userID uuid.UUID, req CreateRu
 	if freq == "" {
 		freq = FreqMonthly
 	}
-	switch freq {
-	case FreqOneOff, FreqDaily, FreqWeekly, FreqMonthly:
-	default:
-		return nil, fmt.Errorf("pay_cycle_frequency must be one_off, daily, weekly, or monthly")
+	if freq != FreqMonthly {
+		return nil, fmt.Errorf("pay_cycle_frequency must be monthly in v1")
 	}
 	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
 	if currency == "" {
@@ -117,7 +115,39 @@ func (s *Service) CreateRule(ctx context.Context, userID uuid.UUID, req CreateRu
 		rule.SavingsWalletID = nil
 	}
 
-	// Validate rule produces a sane allocation by simulating against a sample amount? no.
+	// A destination can be assigned to at most one split rule per user.
+	if rule.BeneficiaryID != nil {
+		owned, err := s.repo.DestinationBelongsToUser(ctx, userID, *rule.BeneficiaryID, "beneficiary")
+		if err != nil {
+			return nil, err
+		}
+		if !owned {
+			return nil, fmt.Errorf("beneficiary not found or inactive")
+		}
+		used, err := s.repo.DestinationHasRule(ctx, userID, "beneficiary", *rule.BeneficiaryID)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			return nil, fmt.Errorf("this beneficiary already has a split rule")
+		}
+	}
+	if rule.SavingsWalletID != nil {
+		owned, err := s.repo.DestinationBelongsToUser(ctx, userID, *rule.SavingsWalletID, "savings_wallet")
+		if err != nil {
+			return nil, err
+		}
+		if !owned {
+			return nil, fmt.Errorf("active savings wallet not found")
+		}
+		used, err := s.repo.DestinationHasRule(ctx, userID, "savings_wallet", *rule.SavingsWalletID)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			return nil, fmt.Errorf("this wallet already has a split rule")
+		}
+	}
 	if err := s.repo.CreateRule(ctx, rule); err != nil {
 		return nil, err
 	}
@@ -138,13 +168,11 @@ func (s *Service) UpdateRule(ctx context.Context, userID, id uuid.UUID, req Upda
 	}
 	if req.PayCycleFrequency != nil {
 		f := Frequency(strings.ToLower(strings.TrimSpace(*req.PayCycleFrequency)))
-		switch f {
-		case FreqOneOff, FreqDaily, FreqWeekly, FreqMonthly:
-			s := string(f)
-			req.PayCycleFrequency = &s
-		default:
-			return nil, fmt.Errorf("invalid pay_cycle_frequency")
+		if f != FreqMonthly {
+			return nil, fmt.Errorf("pay_cycle_frequency must be monthly in v1")
 		}
+		s := string(f)
+		req.PayCycleFrequency = &s
 	}
 	if req.MinimumBalanceKobo != nil && *req.MinimumBalanceKobo < 0 {
 		return nil, fmt.Errorf("minimum_balance_kobo cannot be negative")

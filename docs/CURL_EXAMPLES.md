@@ -65,9 +65,23 @@ curl -s -X POST "$BASE_URL/auth/reset-password" \
   -d '{"token":"<reset_token>","new_password":"NewStrongPass123"}'
 ```
 
-## KYC (Dojah sandbox)
+## KYC (Bytid)
 
-### Verify NIN/BVN
+### Start a hosted verification (liveness + face match)
+```bash
+curl -s -X POST "$BASE_URL/kyc/sessions" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id_types":["nin","bvn"]}'   # body is optional
+```
+Open `session.verification_url` in a browser to complete the check. Calling this again returns the same open session (`200` instead of `201`).
+
+### Check a session (also refreshes pending sessions from Bytid)
+```bash
+curl -s "$BASE_URL/kyc/sessions/$SESSION_ID" -H "Authorization: Bearer $TOKEN"
+```
+
+### NIN/BVN lookup (tier 1)
 ```bash
 curl -s -X POST "$BASE_URL/kyc/verify" \
   -H "Authorization: Bearer $TOKEN" \
@@ -75,11 +89,12 @@ curl -s -X POST "$BASE_URL/kyc/verify" \
   -d '{
     "type":"nin",
     "id_number":"12345678901",
-    "first_name":"Test",
-    "last_name":"User",
-    "date_of_birth":"1990-01-01"
+    "first_name":"Adaeze",
+    "last_name":"Okafor",
+    "date_of_birth":"1990-01-15"
   }'
 ```
+`first_name` and `last_name` are required. Sandbox: IDs ending in `00` are not found, `99` simulates an outage; any other number returns the test identity ADAEZE TEST OKAFOR.
 
 ### KYC status
 ```bash
@@ -90,6 +105,12 @@ curl -s "$BASE_URL/kyc/status" -H "Authorization: Bearer $TOKEN"
 ```bash
 curl -s "$BASE_URL/kyc/history" -H "Authorization: Bearer $TOKEN"
 ```
+
+### Send a signed test webhook locally
+```bash
+BYTID_WEBHOOK_SECRET=whsec_... ./scripts/simulate_bytid_webhook.sh "$SESSION_REFERENCE" "$BASE_URL"
+```
+The server still asks Bytid for the real result, so this cannot verify anyone by itself.
 
 ## Wallets
 
@@ -246,4 +267,48 @@ curl -s "$BASE_URL/transactions/<transaction_id>/receipt" -H "Authorization: Bea
 ```bash
 curl -s "$BASE_URL/transactions/statement.csv?from=2026-01-01T00:00:00Z&to=2026-12-31T23:59:59Z" \
   -H "Authorization: Bearer $TOKEN" -o statement.csv
+```
+
+
+## Salary account and expected payday
+
+### Set expected payday (informational only)
+```bash
+curl -s -X PUT "$BASE_URL/salary/expected-payday" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"expected_payday":25}'
+```
+
+### Request a dedicated salary account
+```bash
+curl -s -X POST "$BASE_URL/salary/account/provision" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"consent":true}'
+```
+
+This requires verified adult KYC (including a verified date of birth), a phone number, and an eligible Paystack DVA integration. An uncertain provider request is not automatically repeated.
+
+### Get salary account status
+```bash
+curl -s "$BASE_URL/salary/account" -H "Authorization: Bearer $TOKEN"
+```
+
+## Notifications and statements
+
+```bash
+curl -s "$BASE_URL/notifications" -H "Authorization: Bearer $TOKEN"
+curl -s -X POST "$BASE_URL/notifications/read-all" -H "Authorization: Bearer $TOKEN"
+curl -s "$BASE_URL/transactions/statement.pdf" -H "Authorization: Bearer $TOKEN" -o paysplit-statement.pdf
+```
+
+## Admin APIs
+
+Use an access token for an account that has been explicitly promoted with the controlled SQL procedure in `scripts/bootstrap_admin.sql`.
+
+```bash
+curl -s "$BASE_URL/admin/overview" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s "$BASE_URL/admin/users?q=example&limit=50&offset=0" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s "$BASE_URL/admin/salary-payins" -H "Authorization: Bearer $ADMIN_TOKEN"
 ```

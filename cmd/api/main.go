@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/recoding/paysplit/internal/admin"
 	"github.com/recoding/paysplit/internal/audit"
 	"github.com/recoding/paysplit/internal/auth"
 	"github.com/recoding/paysplit/internal/beneficiary"
@@ -20,8 +21,10 @@ import (
 	"github.com/recoding/paysplit/internal/httpx"
 	"github.com/recoding/paysplit/internal/kyc"
 	"github.com/recoding/paysplit/internal/ledger"
+	"github.com/recoding/paysplit/internal/notifications"
 	"github.com/recoding/paysplit/internal/notify"
 	"github.com/recoding/paysplit/internal/payments"
+	"github.com/recoding/paysplit/internal/salary"
 	"github.com/recoding/paysplit/internal/splitter"
 	"github.com/recoding/paysplit/internal/transactions"
 	"github.com/recoding/paysplit/internal/wallet"
@@ -83,10 +86,20 @@ func main() {
 	benefSvc := beneficiary.NewService(benefRepo, paystackClient)
 	benefHandler := beneficiary.NewHandler(benefSvc)
 
-	dojahClient := kyc.NewDojahClient(cfg.DojahAppID, cfg.DojahSecretKey, cfg.DojahBaseURL)
+	bytidClient := kyc.NewBytidClient(cfg.BytidAPIKey, cfg.BytidBaseURL)
 	kycRepo := kyc.NewRepository(pool)
-	kycSvc := kyc.NewService(kycRepo, dojahClient, notifier, pool)
+	kycSvc := kyc.NewService(kycRepo, bytidClient, notifier, kyc.Options{
+		RedirectURL:      cfg.BytidRedirectURL,
+		RequireNameMatch: cfg.BytidRequireNameMatch,
+	})
 	kycHandler := kyc.NewHandler(kycSvc)
+	kycWebhook := kyc.NewWebhookHandler(kycSvc, cfg.BytidWebhookSecret)
+	if cfg.BytidAPIKey == "" {
+		slog.Warn("BYTID_API_KEY is not set: KYC verification is disabled and users stay unverified")
+	}
+	if cfg.BytidWebhookSecret == "" {
+		slog.Warn("BYTID_WEBHOOK_SECRET is not set: Bytid webhooks will be rejected")
+	}
 
 	splitRepo := splitter.NewRepository(pool)
 	splitEngine := splitter.NewEngine()
@@ -98,6 +111,9 @@ func main() {
 	webhookHandler := payments.NewWebhookHandler(pool, paystackClient, ledgerSvc, splitRunner, notifier, cfg.PaystackWebhookSecret)
 
 	txHandler := transactions.NewHandler(pool)
+	adminHandler := admin.NewHandler(pool, paystackClient, auditLogger, cfg.AppBaseURL)
+	notificationHandler := notifications.NewHandler(pool)
+	salaryHandler := salary.NewHandler(pool, paystackClient, cfg.PaystackDVAPreferredBank)
 
 	// Router
 	r := httpx.NewRouter(httpx.RouterConfig{
@@ -124,6 +140,8 @@ func main() {
 	r.Route("/api/v1", func(api chi.Router) {
 		// Auth
 		api.Route("/auth", func(ar chi.Router) {
+			// Shared (PostgreSQL-backed) limit on credential endpoints, enforced across all instances.
+			ar.Use(httpx.NewDBRateLimiter(pool, "auth", 20, time.Minute).Middleware)
 			ar.Post("/register", authHandler.Register)
 			ar.Post("/login", authHandler.Login)
 			ar.Post("/refresh", authHandler.Refresh)
@@ -136,6 +154,7 @@ func main() {
 				pr.Use(auth.Middleware(jwtm))
 				pr.Get("/me", authHandler.Me)
 				pr.Post("/resend-verification", authHandler.ResendVerification)
+				pr.Post("/change-password", authHandler.ChangePassword)
 			})
 		})
 
@@ -143,9 +162,25 @@ func main() {
 		api.Group(func(pr chi.Router) {
 			pr.Use(auth.Middleware(jwtm))
 
+			// Salary profile and expected payday. Payday never triggers a split by itself.
+			pr.Route("/salary", func(sr chi.Router) {
+				sr.Get("/account", salaryHandler.Get)
+				sr.Post("/account/provision", salaryHandler.Provision)
+				sr.Put("/expected-payday", salaryHandler.UpdatePayday)
+			})
+
+			// In-app notifications
+			pr.Route("/notifications", func(nr chi.Router) {
+				nr.Get("/", notificationHandler.List)
+				nr.Post("/read-all", notificationHandler.MarkAllRead)
+				nr.Post("/{id}/read", notificationHandler.MarkRead)
+			})
+
 			// KYC
 			pr.Route("/kyc", func(kr chi.Router) {
 				kr.Post("/verify", kycHandler.Verify)
+				kr.Post("/sessions", kycHandler.StartSession)
+				kr.Get("/sessions/{id}", kycHandler.GetSession)
 				kr.Get("/status", kycHandler.Status)
 				kr.Get("/history", kycHandler.History)
 			})
@@ -155,6 +190,7 @@ func main() {
 				wr.Get("/", walletHandler.List)
 				wr.Post("/", walletHandler.Create)
 				wr.Get("/{id}", walletHandler.Get)
+				wr.Patch("/{id}", walletHandler.Update)
 				wr.Get("/{id}/transactions", walletHandler.Transactions)
 			})
 
@@ -190,6 +226,7 @@ func main() {
 			pr.Route("/transactions", func(tr chi.Router) {
 				tr.Get("/", txHandler.List)
 				tr.Get("/statement.csv", txHandler.StatementCSV)
+				tr.Get("/statement.pdf", txHandler.StatementPDF)
 				tr.Get("/{id}", txHandler.Get)
 				tr.Get("/{id}/receipt", txHandler.Receipt)
 			})
@@ -201,14 +238,31 @@ func main() {
 			})
 		})
 
+		// Admin APIs: regular access tokens are accepted only for DB-authorised admins.
+		api.Group(func(ar chi.Router) {
+			ar.Use(auth.Middleware(jwtm))
+			ar.Use(admin.RequireAdmin(pool))
+			ar.Route("/admin", func(ad chi.Router) {
+				ad.Get("/overview", adminHandler.Overview)
+				ad.Get("/users", adminHandler.Users)
+				ad.Get("/users/{id}", adminHandler.UserDetail)
+				ad.Get("/salary-payins", adminHandler.SalaryHistory)
+				ad.Get("/me", adminHandler.Me)
+				ad.Patch("/me", adminHandler.UpdateMe)
+				ad.Post("/payins", adminHandler.CreatePayin)
+				ad.Get("/payins", adminHandler.ListPayins)
+				ad.Get("/payins/{id}", adminHandler.GetPayin)
+			})
+		})
+
 		// Webhooks (public but signature-verified)
 		api.Post("/webhooks/paystack", webhookHandler.HandlePaystack)
+		api.Post("/webhooks/bytid", kycWebhook.HandleBytid)
 	})
 
 	// Background jobs
 	stopJobs := make(chan struct{})
-	go runSplitScheduler(stopJobs, cfg.SplitSchedulerInterval, splitRunner, pool, logger)
-	go runTransferRetryWorker(stopJobs, cfg.TransferRetryInterval, cfg.TransferMaxAttempts, pool, paystackClient, logger)
+	go runTransferReconciliationWorker(stopJobs, cfg.TransferReconcileInterval, pool, splitRunner, logger)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

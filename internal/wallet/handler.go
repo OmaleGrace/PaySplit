@@ -115,3 +115,30 @@ func (h *Handler) Transactions(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"wallet_id": wallet.ID, "items": items, "limit": limit, "offset": offset})
 }
+
+func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.Error(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Error(w, r, http.StatusBadRequest, "invalid_id", "Invalid wallet id", nil)
+		return
+	}
+	var req UpdateWalletRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	updated, err := h.svc.Update(r.Context(), userID, id, req)
+	if err != nil {
+		if err == ErrNotFound {
+			httpx.Error(w, r, http.StatusNotFound, "not_found", "Wallet not found", nil)
+			return
+		}
+		httpx.Error(w, r, http.StatusBadRequest, "validation_error", err.Error(), nil)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, updated)
+}

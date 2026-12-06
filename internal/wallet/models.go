@@ -49,3 +49,8 @@ type WalletStatementEntry struct {
 	Status           string    `json:"status"`
 	CreatedAt        time.Time `json:"created_at"`
 }
+
+type UpdateWalletRequest struct {
+	Name   *string       `json:"name"`
+	Status *WalletStatus `json:"status"`
+}

@@ -138,18 +138,39 @@ func (h *Handler) Execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.kyc != nil {
-		verified, tier, err := h.kyc.IsVerified(r.Context(), userID)
+		rules, err := h.svc.ListRules(r.Context(), userID)
 		if err != nil {
 			httpx.InternalError(w, r, err)
 			return
 		}
-		if !verified {
-			httpx.Error(w, r, http.StatusForbidden, "kyc_required", "KYC verification is required before executing splits that may disburse funds", map[string]any{"tier": tier})
-			return
+		needsKYC := false
+		for _, rule := range rules {
+			if rule.IsActive && rule.DestinationType == DestBeneficiary {
+				needsKYC = true
+				break
+			}
+		}
+		if needsKYC {
+			verified, tier, err := h.kyc.IsVerified(r.Context(), userID)
+			if err != nil {
+				httpx.InternalError(w, r, err)
+				return
+			}
+			if !verified {
+				httpx.Error(w, r, http.StatusForbidden, "kyc_required", "KYC verification is required before beneficiary disbursements", map[string]any{"tier": tier})
+				return
+			}
 		}
 	}
 	var req ExecuteRequest
 	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = r.Header.Get("Idempotency-Key")
+	}
+	if req.IdempotencyKey == "" {
+		httpx.Error(w, r, http.StatusBadRequest, "idempotency_key_required", "Provide an idempotency_key in the body or Idempotency-Key header", nil)
 		return
 	}
 	run, err := h.runner.ExecuteManual(r.Context(), userID, req.AmountKobo, req.Currency, req.TriggerReference, req.IdempotencyKey)

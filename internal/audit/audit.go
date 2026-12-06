@@ -39,7 +39,7 @@ func (l *Logger) Log(ctx context.Context, e Event) {
 	}
 	_, err := l.pool.Exec(ctx, `
 		INSERT INTO audit_logs (user_id, action, resource_type, resource_id, metadata, ip_address, request_id)
-		VALUES ($1, $2, $3, NULLIF($4,''), $5, NULLIF($6,''), NULLIF($7,''))
+		VALUES ($1, $2, $3, NULLIF($4,'')::uuid, $5, NULLIF($6,''), NULLIF($7,''))
 	`, e.UserID, e.Action, e.Resource, e.ResourceID, meta, e.IPAddress, e.RequestID)
 	if err != nil {
 		slog.Error("audit log insert failed", "action", e.Action, "error", err)

@@ -34,9 +34,9 @@ This document explains the technology and library choices for the PaySplit backe
 
 **Why:** Paystack is a practical Nigerian payment provider with good APIs for collections and transfers. The implementation uses real Paystack sandbox/test endpoints (no fake payment logic). Webhook signatures are verified using HMAC SHA512.
 
-## KYC: Dojah Sandbox API
+## KYC: Bytid API
 
-**Why:** Dojah provides Nigerian identity verification (NIN/BVN/liveness) APIs. The implementation makes real sandbox API calls and stores verification status/history. No verification is marked successful without a provider-confirmed match.
+**Why:** Bytid provides Nigerian NIN/BVN verification, liveness detection and face matching behind one response shape, a free sandbox, hosted verification links (no camera UI to build) and signed webhooks. PaySplit makes real Bytid calls, stores verification status/history, and never marks a user verified without a provider-confirmed result fetched from Bytid's API.
 
 ## Email: Pluggable sender (noop/SMTP/Resend/Brevo)
 

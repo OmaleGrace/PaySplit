@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -22,13 +23,16 @@ type Config struct {
 	PasswordResetTTL time.Duration
 	EmailVerifyTTL   time.Duration
 
-	PaystackSecretKey     string
-	PaystackBaseURL       string
-	PaystackWebhookSecret string
+	PaystackSecretKey        string
+	PaystackBaseURL          string
+	PaystackWebhookSecret    string
+	PaystackDVAPreferredBank string
 
-	DojahAppID     string
-	DojahSecretKey string
-	DojahBaseURL   string
+	BytidAPIKey           string
+	BytidBaseURL          string
+	BytidWebhookSecret    string
+	BytidRedirectURL      string
+	BytidRequireNameMatch bool
 
 	EmailProvider string
 	EmailFrom     string
@@ -44,9 +48,7 @@ type Config struct {
 	CORSAllowedOrigins []string
 	RateLimitPerMinute int
 
-	SplitSchedulerInterval time.Duration
-	TransferRetryInterval  time.Duration
-	TransferMaxAttempts    int
+	TransferReconcileInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -65,13 +67,15 @@ func Load() (Config, error) {
 		PasswordResetTTL: getDurationMinutes("PASSWORD_RESET_TTL_MIN", 30),
 		EmailVerifyTTL:   getDurationHours("EMAIL_VERIFY_TTL_HOURS", 24),
 
-		PaystackSecretKey:     os.Getenv("PAYSTACK_SECRET_KEY"),
-		PaystackBaseURL:       getEnv("PAYSTACK_BASE_URL", "https://api.paystack.co"),
-		PaystackWebhookSecret: os.Getenv("PAYSTACK_WEBHOOK_SECRET"),
+		PaystackSecretKey:        os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackBaseURL:          getEnv("PAYSTACK_BASE_URL", "https://api.paystack.co"),
+		PaystackWebhookSecret:    os.Getenv("PAYSTACK_WEBHOOK_SECRET"),
+		PaystackDVAPreferredBank: getEnv("PAYSTACK_DVA_PREFERRED_BANK", "test-bank"),
 
-		DojahAppID:     os.Getenv("DOJAH_APP_ID"),
-		DojahSecretKey: os.Getenv("DOJAH_SECRET_KEY"),
-		DojahBaseURL:   getEnv("DOJAH_BASE_URL", "https://api.dojah.io"),
+		BytidAPIKey:        strings.TrimSpace(os.Getenv("BYTID_API_KEY")),
+		BytidBaseURL:       getEnv("BYTID_BASE_URL", "https://api.bytid.com/v1"),
+		BytidWebhookSecret: strings.TrimSpace(os.Getenv("BYTID_WEBHOOK_SECRET")),
+		BytidRedirectURL:   strings.TrimSpace(os.Getenv("BYTID_REDIRECT_URL")),
 
 		EmailProvider: strings.ToLower(getEnv("EMAIL_PROVIDER", "noop")), // noop | smtp | resend | brevo
 		EmailFrom:     getEnv("EMAIL_FROM", "PaySplit <no-reply@paysplit.local>"),
@@ -87,9 +91,14 @@ func Load() (Config, error) {
 		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173")),
 		RateLimitPerMinute: getInt("RATE_LIMIT_PER_MINUTE", 120),
 
-		SplitSchedulerInterval: getDurationSeconds("SPLIT_SCHEDULER_INTERVAL_SEC", 60),
-		TransferRetryInterval:  getDurationSeconds("TRANSFER_RETRY_INTERVAL_SEC", 60),
-		TransferMaxAttempts:    getInt("TRANSFER_MAX_ATTEMPTS", 5),
+		TransferReconcileInterval: getDurationSeconds("TRANSFER_RECONCILE_INTERVAL_SEC", 60),
+	}
+
+	// Name matching against the account name defaults to ON for live Bytid keys and OFF for sandbox
+	// keys (every sandbox identity has the same test name). BYTID_REQUIRE_NAME_MATCH overrides.
+	cfg.BytidRequireNameMatch = getBool("BYTID_REQUIRE_NAME_MATCH", strings.HasPrefix(cfg.BytidAPIKey, "uvk_live_"))
+	if cfg.BytidRedirectURL != "" && !strings.HasPrefix(cfg.BytidRedirectURL, "https://") {
+		return cfg, fmt.Errorf("BYTID_REDIRECT_URL must be an https URL")
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -100,6 +109,53 @@ func Load() (Config, error) {
 	}
 	if len(cfg.JWTSecret) < 32 {
 		return cfg, fmt.Errorf("JWT_SECRET must be at least 32 characters")
+	}
+	if strings.TrimSpace(cfg.PaystackSecretKey) != "" && !strings.HasPrefix(strings.TrimSpace(cfg.PaystackSecretKey), "sk_test_") {
+		return cfg, fmt.Errorf("PAYSTACK_SECRET_KEY must be a Paystack test key (sk_test_...) in this assessment build")
+	}
+	if strings.TrimSpace(cfg.BytidAPIKey) != "" && !strings.HasPrefix(strings.TrimSpace(cfg.BytidAPIKey), "uvk_test_") {
+		return cfg, fmt.Errorf("BYTID_API_KEY must be a Bytid sandbox key (uvk_test_...) in this assessment build")
+	}
+	if cfg.IsProduction() {
+		if strings.Contains(strings.ToLower(cfg.DatabaseURL), "sslmode=disable") {
+			return cfg, fmt.Errorf("DATABASE_URL must use TLS in production")
+		}
+		if _, err := mail.ParseAddress(cfg.EmailFrom); err != nil {
+			return cfg, fmt.Errorf("EMAIL_FROM must be a valid sender address in production")
+		}
+		if !strings.HasPrefix(cfg.AppBaseURL, "https://") {
+			return cfg, fmt.Errorf("APP_BASE_URL must use https in production")
+		}
+		if len(cfg.CORSAllowedOrigins) == 0 {
+			return cfg, fmt.Errorf("CORS_ALLOWED_ORIGINS must contain the frontend origin in production")
+		}
+		for _, origin := range cfg.CORSAllowedOrigins {
+			if origin == "*" {
+				return cfg, fmt.Errorf("wildcard CORS is not allowed in production; set exact frontend origins")
+			}
+		}
+		if cfg.PaystackSecretKey == "" {
+			return cfg, fmt.Errorf("PAYSTACK_SECRET_KEY is required in production")
+		}
+		if cfg.BytidAPIKey == "" || cfg.BytidWebhookSecret == "" {
+			return cfg, fmt.Errorf("BYTID_API_KEY and BYTID_WEBHOOK_SECRET are required in production")
+		}
+		switch cfg.EmailProvider {
+		case "smtp":
+			if cfg.SMTPHost == "" {
+				return cfg, fmt.Errorf("SMTP_HOST is required when EMAIL_PROVIDER=smtp")
+			}
+		case "resend":
+			if cfg.ResendAPIKey == "" {
+				return cfg, fmt.Errorf("RESEND_API_KEY is required when EMAIL_PROVIDER=resend")
+			}
+		case "brevo":
+			if cfg.BrevoAPIKey == "" {
+				return cfg, fmt.Errorf("BREVO_API_KEY is required when EMAIL_PROVIDER=brevo")
+			}
+		default:
+			return cfg, fmt.Errorf("EMAIL_PROVIDER must be smtp, resend, or brevo in production")
+		}
 	}
 	// Safety guard: never allow live Paystack keys in this assessment/sandbox project.
 	if strings.HasPrefix(strings.TrimSpace(cfg.PaystackSecretKey), "sk_live_") || strings.HasPrefix(strings.TrimSpace(cfg.PaystackWebhookSecret), "sk_live_") {
@@ -119,6 +175,17 @@ func getEnv(key, def string) string {
 	return def
 }
 
+func getBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	}
+	return def
+}
+
 func getInt(key string, def int) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
@@ -132,15 +199,27 @@ func getInt(key string, def int) int {
 }
 
 func getDurationMinutes(key string, def int) time.Duration {
-	return time.Duration(getInt(key, def)) * time.Minute
+	n := getInt(key, def)
+	if n <= 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Minute
 }
 
 func getDurationHours(key string, def int) time.Duration {
-	return time.Duration(getInt(key, def)) * time.Hour
+	n := getInt(key, def)
+	if n <= 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Hour
 }
 
 func getDurationSeconds(key string, def int) time.Duration {
-	return time.Duration(getInt(key, def)) * time.Second
+	n := getInt(key, def)
+	if n <= 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Second
 }
 
 func splitCSV(s string) []string {

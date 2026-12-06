@@ -68,6 +68,11 @@ func (r *PgRepository) UpdatePassword(ctx context.Context, userID uuid.UUID, pas
 	return err
 }
 
+func (r *PgRepository) RevokeAllSessions(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID)
+	return err
+}
+
 func (r *PgRepository) CreateSession(ctx context.Context, s *Session) error {
 	return r.pool.QueryRow(ctx, `
 		INSERT INTO auth_sessions (user_id, refresh_token_hash, user_agent, ip_address, expires_at)

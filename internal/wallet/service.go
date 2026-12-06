@@ -167,3 +167,52 @@ func (s *Service) GetMain(ctx context.Context, userID uuid.UUID) (*Wallet, error
 	w.BalanceKobo = bal
 	return w, nil
 }
+
+func (s *Service) Update(ctx context.Context, userID, walletID uuid.UUID, req UpdateWalletRequest) (*Wallet, error) {
+	w, err := s.Get(ctx, userID, walletID)
+	if err != nil {
+		return nil, err
+	}
+	name := w.Name
+	if req.Name != nil {
+		name = httpx.CleanString(*req.Name, 100)
+		if name == "" {
+			return nil, fmt.Errorf("wallet name is required")
+		}
+	}
+	status := w.Status
+	if req.Status != nil {
+		status = *req.Status
+	}
+	if status != StatusActive && status != StatusFrozen && status != StatusClosed {
+		return nil, fmt.Errorf("invalid wallet status")
+	}
+	if w.Type == TypeMain && status == StatusClosed {
+		return nil, fmt.Errorf("the main wallet cannot be closed")
+	}
+	if status == StatusClosed && w.BalanceKobo != 0 {
+		return nil, fmt.Errorf("wallet must have a zero balance before it can be closed")
+	}
+	if status == StatusClosed {
+		var pendingTransfers int
+		err = s.repo.pool.QueryRow(ctx, `SELECT COUNT(*) FROM transfers t JOIN split_runs sr ON sr.id=t.split_run_id WHERE sr.wallet_id=$1 AND t.status IN ('pending','processing')`, walletID).Scan(&pendingTransfers)
+		if err != nil {
+			return nil, err
+		}
+		if pendingTransfers > 0 {
+			return nil, fmt.Errorf("wallet has pending transfers and cannot be closed")
+		}
+		var activeRules int
+		err = s.repo.pool.QueryRow(ctx, `SELECT COUNT(*) FROM split_rules WHERE savings_wallet_id=$1 AND is_active=true`, walletID).Scan(&activeRules)
+		if err != nil {
+			return nil, err
+		}
+		if activeRules > 0 {
+			return nil, fmt.Errorf("disable split rules using this wallet before closing it")
+		}
+	}
+	if err = s.repo.Update(ctx, userID, walletID, name, status); err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, userID, walletID)
+}

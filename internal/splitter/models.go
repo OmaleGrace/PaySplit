@@ -85,13 +85,21 @@ type Allocation struct {
 	Priority        int             `json:"priority"`
 }
 
+type SkippedAllocation struct {
+	RuleID              uuid.UUID `json:"rule_id"`
+	RuleName            string    `json:"rule_name"`
+	RequestedAmountKobo int64     `json:"requested_amount_kobo"`
+	Reason              string    `json:"reason"`
+}
+
 type PreviewResponse struct {
-	TotalAmountKobo     int64        `json:"total_amount_kobo"`
-	AllocatedAmountKobo int64        `json:"allocated_amount_kobo"`
-	RemainderAmountKobo int64        `json:"remainder_amount_kobo"`
-	Currency            string       `json:"currency"`
-	Allocations         []Allocation `json:"allocations"`
-	Warnings            []string     `json:"warnings,omitempty"`
+	TotalAmountKobo     int64               `json:"total_amount_kobo"`
+	AllocatedAmountKobo int64               `json:"allocated_amount_kobo"`
+	RemainderAmountKobo int64               `json:"remainder_amount_kobo"`
+	Currency            string              `json:"currency"`
+	Allocations         []Allocation        `json:"allocations"`
+	SkippedAllocations  []SkippedAllocation `json:"skipped_allocations,omitempty"`
+	Warnings            []string            `json:"warnings,omitempty"`
 }
 
 type SplitRun struct {

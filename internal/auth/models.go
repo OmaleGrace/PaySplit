@@ -67,6 +67,7 @@ type Repository interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*User, error)
 	SetEmailVerified(ctx context.Context, userID uuid.UUID) error
 	UpdatePassword(ctx context.Context, userID uuid.UUID, passwordHash string) error
+	RevokeAllSessions(ctx context.Context, userID uuid.UUID) error
 
 	CreateSession(ctx context.Context, s *Session) error
 	GetSessionByRefreshHash(ctx context.Context, hash string) (*Session, error)

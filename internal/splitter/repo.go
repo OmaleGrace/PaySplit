@@ -3,6 +3,7 @@ package splitter
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -188,4 +189,34 @@ func (r *Repository) ListRuns(ctx context.Context, userID uuid.UUID, limit, offs
 		out = append(out, run)
 	}
 	return out, rows.Err()
+}
+
+func (r *Repository) DestinationHasRule(ctx context.Context, userID uuid.UUID, kind string, destinationID uuid.UUID) (bool, error) {
+	var exists bool
+	var q string
+	switch kind {
+	case "beneficiary":
+		q = `SELECT EXISTS(SELECT 1 FROM split_rules WHERE user_id=$1 AND beneficiary_id=$2)`
+	case "savings_wallet":
+		q = `SELECT EXISTS(SELECT 1 FROM split_rules WHERE user_id=$1 AND savings_wallet_id=$2)`
+	default:
+		return false, fmt.Errorf("unsupported destination type")
+	}
+	err := r.pool.QueryRow(ctx, q, userID, destinationID).Scan(&exists)
+	return exists, err
+}
+
+func (r *Repository) DestinationBelongsToUser(ctx context.Context, userID, destinationID uuid.UUID, kind string) (bool, error) {
+	var exists bool
+	var q string
+	switch kind {
+	case "beneficiary":
+		q = `SELECT EXISTS(SELECT 1 FROM beneficiaries WHERE id=$1 AND user_id=$2 AND is_active=true)`
+	case "savings_wallet":
+		q = `SELECT EXISTS(SELECT 1 FROM wallets WHERE id=$1 AND user_id=$2 AND type='savings' AND status='active')`
+	default:
+		return false, fmt.Errorf("unsupported destination type")
+	}
+	err := r.pool.QueryRow(ctx, q, destinationID, userID).Scan(&exists)
+	return exists, err
 }

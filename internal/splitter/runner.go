@@ -50,10 +50,9 @@ func (r *Runner) ExecuteManual(ctx context.Context, userID uuid.UUID, amountKobo
 		return nil, fmt.Errorf("only NGN is supported")
 	}
 	if strings.TrimSpace(idempotencyKey) == "" {
-		idempotencyKey = "manual:" + userID.String() + ":" + uuid.New().String()
-	} else {
-		idempotencyKey = "manual:" + userID.String() + ":" + strings.TrimSpace(idempotencyKey)
+		return nil, fmt.Errorf("idempotency_key (or Idempotency-Key header) is required for manual runs")
 	}
+	idempotencyKey = "manual:" + userID.String() + ":" + strings.TrimSpace(idempotencyKey)
 	wallet, err := r.getMainWallet(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -81,17 +80,21 @@ type walletRow struct {
 	UserID          uuid.UUID
 	LedgerAccountID uuid.UUID
 	Currency        string
+	Status          string
 }
 
 func (r *Runner) getMainWallet(ctx context.Context, userID uuid.UUID) (*walletRow, error) {
 	w := &walletRow{}
-	err := r.pool.QueryRow(ctx, `SELECT id, user_id, ledger_account_id, currency FROM wallets WHERE user_id=$1 AND type='main' ORDER BY created_at ASC LIMIT 1`, userID).
-		Scan(&w.ID, &w.UserID, &w.LedgerAccountID, &w.Currency)
+	err := r.pool.QueryRow(ctx, `SELECT id, user_id, ledger_account_id, currency, status FROM wallets WHERE user_id=$1 AND type='main' ORDER BY created_at ASC LIMIT 1`, userID).
+		Scan(&w.ID, &w.UserID, &w.LedgerAccountID, &w.Currency, &w.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("main wallet not found for user")
 	}
 	if err != nil {
 		return nil, err
+	}
+	if w.Status != "active" {
+		return nil, fmt.Errorf("main wallet is %s and cannot be used for split execution", w.Status)
 	}
 	return w, nil
 }
@@ -114,8 +117,12 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var lockedWalletID uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM wallets WHERE id=$1 FOR UPDATE`, walletID).Scan(&lockedWalletID); err != nil {
+	var walletStatus string
+	if err := tx.QueryRow(ctx, `SELECT id,status FROM wallets WHERE id=$1 FOR UPDATE`, walletID).Scan(&lockedWalletID, &walletStatus); err != nil {
 		return nil, fmt.Errorf("lock wallet: %w", err)
+	}
+	if walletStatus != "active" {
+		return nil, fmt.Errorf("main wallet is %s and cannot be used for split execution", walletStatus)
 	}
 
 	// Re-check idempotency after lock.
@@ -136,18 +143,18 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	if err != nil {
 		return nil, err
 	}
-	preview, err := r.engine.Compute(amountKobo, rules)
-	if err != nil {
-		return nil, err
-	}
-
-	// Ensure wallet has sufficient balance for allocations (we leave remainder in wallet).
+	// Percentages use the original confirmed salary amount; available funds only
+	// determine whether each priority-ordered rule can be fully funded.
 	available, err := r.getAccountBalanceTx(ctx, tx, walletLedgerAccountID)
 	if err != nil {
 		return nil, err
 	}
-	if available < preview.AllocatedAmountKobo {
-		return nil, fmt.Errorf("insufficient wallet balance for split allocations: available %s, required %s", money.FormatNGN(money.Kobo(available)), money.FormatNGN(money.Kobo(preview.AllocatedAmountKobo)))
+	if triggerType == "manual" && available < amountKobo {
+		return nil, fmt.Errorf("manual split amount exceeds available main wallet balance")
+	}
+	preview, err := r.engine.ComputeWithAvailable(amountKobo, available, rules)
+	if err != nil {
+		return nil, err
 	}
 
 	run := &SplitRun{
@@ -175,6 +182,14 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	runStatus := "completed"
 	var runErrMsg string
 
+	// Persist every skipped rule so the run history explains what was requested
+	// and why no money was allocated.
+	for _, skipped := range preview.SkippedAllocations {
+		if _, err := tx.Exec(ctx, `INSERT INTO split_run_items (split_run_id,rule_id,destination_type,amount_kobo,status,error_message) VALUES ($1,$2,'internal',$3,'abandoned',$4)`, run.ID, skipped.RuleID, skipped.RequestedAmountKobo, skipped.Reason); err != nil {
+			return nil, err
+		}
+	}
+
 	for _, alloc := range preview.Allocations {
 		var itemID uuid.UUID
 		err := tx.QueryRow(ctx, `
@@ -192,12 +207,16 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 			}
 			var savLedgerID uuid.UUID
 			var savUserID uuid.UUID
-			err = tx.QueryRow(ctx, `SELECT user_id, ledger_account_id FROM wallets WHERE id=$1`, *alloc.SavingsWalletID).Scan(&savUserID, &savLedgerID)
+			var savStatus string
+			err = tx.QueryRow(ctx, `SELECT user_id, ledger_account_id, status FROM wallets WHERE id=$1`, *alloc.SavingsWalletID).Scan(&savUserID, &savLedgerID, &savStatus)
 			if err != nil {
 				return nil, fmt.Errorf("lookup savings wallet: %w", err)
 			}
 			if savUserID != userID {
 				return nil, fmt.Errorf("savings wallet does not belong to user")
+			}
+			if savStatus != "active" {
+				return nil, fmt.Errorf("savings wallet is %s", savStatus)
 			}
 
 			// Post balanced ledger move: debit user main wallet (liability down) / credit savings wallet (liability up)
@@ -293,7 +312,7 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	if len(pending) > 0 {
 		runStatus = "processing"
 	}
-	if _, err := tx.Exec(ctx, `UPDATE split_runs SET status=$2, error_message=NULLIF($3,''), completed_at=CASE WHEN $2 IN ('completed','partial','failed') THEN NOW() ELSE NULL END, updated_at=NOW() WHERE id=$1`, run.ID, runStatus, runErrMsg); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE split_runs SET status=$2::split_run_status, error_message=NULLIF($3,''), completed_at=CASE WHEN $2::split_run_status IN ('completed','partial','failed') THEN NOW() ELSE NULL END, updated_at=NOW() WHERE id=$1`, run.ID, runStatus, runErrMsg); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -334,7 +353,7 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	if processingCount > 0 && failedCount > 0 {
 		finalStatus = "partial"
 	}
-	_, _ = r.pool.Exec(ctx, `UPDATE split_runs SET status=$2, completed_at=CASE WHEN $2 IN ('completed','partial','failed') THEN NOW() ELSE completed_at END, updated_at=NOW() WHERE id=$1`, run.ID, finalStatus)
+	_, _ = r.pool.Exec(ctx, `UPDATE split_runs SET status=$2::split_run_status, completed_at=CASE WHEN $2::split_run_status IN ('completed','partial','failed') THEN NOW() ELSE completed_at END, updated_at=NOW() WHERE id=$1`, run.ID, finalStatus)
 	run.Status = finalStatus
 
 	// Notify (best-effort)
@@ -393,9 +412,12 @@ func (r *Runner) executeTransfer(ctx context.Context, userID uuid.UUID, p pendin
 
 	// If transfer succeeded immediately, mark ledger transaction successful.
 	if status == "success" {
-		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='successful', updated_at=NOW() WHERE reference=$1`, "split_"+pItemRunRef(ctx, r.pool, p.ItemID))
-		// Also update by source reference via split_run_item ledger tx
 		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='successful', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
+	} else if status == "failed" || status == "reversed" {
+		if err := r.reverseFailedTransferByReference(ctx, p.Reference); err != nil {
+			return fmt.Errorf("reverse provider-declined transfer: %w", err)
+		}
+		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
 	}
 	return nil
 }
@@ -441,16 +463,12 @@ func (r *Runner) ListRunItems(ctx context.Context, runID uuid.UUID) ([]SplitRunI
 
 func (r *Runner) userKYCStatusTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) (bool, int, error) {
 	var tier int
-	var status string
-	err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(tier),0), COALESCE(MAX(CASE WHEN status='verified' THEN 1 ELSE 0 END),0)
-		FROM kyc_records WHERE user_id=$1
-	`, userID).Scan(&tier, &status)
+	var verified bool
+	err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(tier),0), COALESCE(BOOL_OR(status='verified'),FALSE) FROM kyc_records WHERE user_id=$1`, userID).Scan(&tier, &verified)
 	if err != nil {
 		return false, 0, err
 	}
-	// status is "1" when any verified record exists
-	return status == "1" && tier > 0, tier, nil
+	return verified && tier > 0, tier, nil
 }
 
 func (r *Runner) reverseFailedTransferByReference(ctx context.Context, transferRef string) error {
@@ -650,4 +668,88 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// ReconcileTransfer asks the provider for the outcome of an already-submitted
+// transfer. It deliberately never initiates a second transfer request.
+func (r *Runner) ReconcileTransfer(ctx context.Context, transferID uuid.UUID) error {
+	if r.paystack == nil || r.paystack.SecretKey == "" {
+		return fmt.Errorf("paystack is not configured")
+	}
+	var reference, currentStatus string
+	var itemID *uuid.UUID
+	var runID *uuid.UUID
+	err := r.pool.QueryRow(ctx, `SELECT reference,status,split_run_item_id,split_run_id FROM transfers WHERE id=$1`, transferID).Scan(&reference, &currentStatus, &itemID, &runID)
+	if err != nil {
+		return err
+	}
+	if currentStatus == "success" || currentStatus == "abandoned" {
+		return nil
+	}
+	if currentStatus == "failed" || currentStatus == "reversed" {
+		// A prior attempt may have recorded the provider failure but failed before
+		// the compensating ledger reversal completed. Retry only the idempotent
+		// reversal, never the external transfer.
+		if itemID != nil {
+			if err := r.reverseFailedTransferByReference(ctx, reference); err != nil {
+				return err
+			}
+			if _, err := r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID); err != nil {
+				return err
+			}
+		}
+		if runID != nil {
+			return r.refreshSplitRunStatus(ctx, *runID)
+		}
+		return nil
+	}
+	resp, err := r.paystack.VerifyTransfer(ctx, reference)
+	if err != nil {
+		return err
+	}
+	newStatus := mapPaystackTransferStatus(resp.Status)
+	// Do not regress a terminal state if a delayed response races with a webhook.
+	if newStatus == "processing" {
+		return nil
+	}
+	_, err = r.pool.Exec(ctx, `UPDATE transfers SET status=$2, paystack_transfer_code=NULLIF($3,''), provider_response=$4::jsonb, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, transferID, newStatus, resp.TransferCode, mustJSON(resp))
+	if err != nil {
+		return err
+	}
+	if itemID != nil {
+		_, err = r.pool.Exec(ctx, `UPDATE split_run_items SET status=$2, updated_at=NOW() WHERE id=$1 AND status IN ('pending','processing')`, *itemID, newStatus)
+		if err != nil {
+			return err
+		}
+		if newStatus == "success" {
+			_, err = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='successful',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID)
+			if err != nil {
+				return err
+			}
+		} else if newStatus == "failed" || newStatus == "reversed" {
+			if err := r.reverseFailedTransferByReference(ctx, reference); err != nil {
+				return fmt.Errorf("reverse unrecoverable transfer %s: %w", reference, err)
+			}
+			_, err = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if runID != nil {
+		return r.refreshSplitRunStatus(ctx, *runID)
+	}
+	return nil
+}
+
+func (r *Runner) refreshSplitRunStatus(ctx context.Context, runID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE split_runs sr SET status=CASE
+		WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN 'processing'
+		WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('failed','reversed')) AND EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='success') THEN 'partial'
+		WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('failed','reversed')) THEN 'failed'
+		WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='abandoned') AND NOT EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='success') THEN 'partial'
+		ELSE 'completed' END,
+		completed_at=CASE WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN NULL ELSE NOW() END,
+		updated_at=NOW() WHERE sr.id=$1`, runID)
+	return err
 }

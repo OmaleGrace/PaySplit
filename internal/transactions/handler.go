@@ -278,3 +278,73 @@ func parseDateFilters(r *http.Request) (*time.Time, *time.Time, error) {
 	}
 	return fromPtr, toPtr, nil
 }
+
+// StatementPDF exports the user's ledger transactions as a portable PDF statement.
+func (h *Handler) StatementPDF(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.Error(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
+		return
+	}
+	from, to, err := parseDateFilters(r)
+	if err != nil {
+		httpx.Error(w, r, http.StatusBadRequest, "validation_error", err.Error(), nil)
+		return
+	}
+	q := `SELECT DISTINCT t.created_at,t.reference,t.kind,COALESCE(t.description,''),t.status,t.currency,t.total_amount_kobo
+	FROM ledger_transactions t JOIN ledger_entries e ON e.ledger_transaction_id=t.id JOIN ledger_accounts a ON a.id=e.account_id WHERE a.user_id=$1`
+	args := []any{userID}
+	n := 2
+	if from != nil {
+		q += fmt.Sprintf(" AND t.created_at >= $%d", n)
+		args = append(args, *from)
+		n++
+	}
+	if to != nil {
+		q += fmt.Sprintf(" AND t.created_at <= $%d", n)
+		args = append(args, *to)
+		n++
+	}
+	q += ` ORDER BY t.created_at DESC LIMIT 5000`
+	rows, err := h.pool.Query(r.Context(), q, args...)
+	if err != nil {
+		httpx.InternalError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	lines := []string{"PaySplit - Account Statement", "Generated: " + time.Now().UTC().Format(time.RFC3339)}
+	if from != nil {
+		lines = append(lines, "From: "+from.Format(time.RFC3339))
+	}
+	if to != nil {
+		lines = append(lines, "To: "+to.Format(time.RFC3339))
+	}
+	lines = append(lines, "", "DATE | REFERENCE | TYPE | STATUS | AMOUNT (NGN)", strings.Repeat("-", 95))
+	for rows.Next() {
+		var created time.Time
+		var reference, kind, description, status, currency string
+		var amount int64
+		if err := rows.Scan(&created, &reference, &kind, &description, &status, &currency, &amount); err != nil {
+			httpx.InternalError(w, r, err)
+			return
+		}
+		if len(description) > 36 {
+			description = description[:36]
+		}
+		amountMajor := float64(amount) / 100
+		lines = append(lines, fmt.Sprintf("%s | %s | %s | %s | %s %.2f", created.UTC().Format("2006-01-02 15:04"), reference, kind, status, currency, amountMajor))
+		if description != "" {
+			lines = append(lines, "  "+description)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		httpx.InternalError(w, r, err)
+		return
+	}
+	pdf := buildStatementPDF(lines)
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", "attachment; filename=paysplit-statement.pdf")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(pdf)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdf)
+}

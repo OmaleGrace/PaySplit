@@ -147,6 +147,37 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, sanitizeUser(*u))
 }
 
+type changePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+// ChangePassword lets any authenticated user (customer or admin) rotate their password.
+// All refresh sessions are revoked, so clients must sign in again.
+func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
+	uid, ok := UserIDFromContext(r.Context())
+	if !ok {
+		httpx.Error(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
+		return
+	}
+	var req changePasswordRequest
+	if !httpx.DecodeJSON(w, r, &req) {
+		return
+	}
+	switch err := h.svc.ChangePassword(r.Context(), uid, req.CurrentPassword, req.NewPassword); {
+	case err == nil:
+		h.audit.Log(r.Context(), audit.Event{UserID: ptr(uid.String()), Action: "auth.password_changed", Resource: "user", ResourceID: uid.String(), IPAddress: clientIP(r), RequestID: httpx.RequestIDFromContext(r.Context())})
+		httpx.JSON(w, http.StatusOK, map[string]string{"message": "Password changed. Please sign in again."})
+	case errors.Is(err, ErrWeakPassword):
+		httpx.Error(w, r, http.StatusBadRequest, "validation_error", "Password must be 8-128 chars and include letters and numbers", nil)
+	case errors.Is(err, ErrInvalidCredentials2):
+		h.audit.Log(r.Context(), audit.Event{UserID: ptr(uid.String()), Action: "auth.password_change_failed", Resource: "user", ResourceID: uid.String(), IPAddress: clientIP(r), RequestID: httpx.RequestIDFromContext(r.Context())})
+		httpx.Error(w, r, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect", nil)
+	default:
+		httpx.InternalError(w, r, err)
+	}
+}
+
 func (h *Handler) writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, ErrEmailAlreadyUsed):
@@ -182,18 +213,7 @@ func isValidationMessage(msg string) bool {
 
 func ptr(s string) *string { return &s }
 
-func clientIP(r *http.Request) string {
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return trimSpace(xff[:i])
-			}
-		}
-		return trimSpace(xff)
-	}
-	return r.RemoteAddr
-}
+func clientIP(r *http.Request) string { return httpx.ClientIP(r) }
 
 func trimSpace(s string) string {
 	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {

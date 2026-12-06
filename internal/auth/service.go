@@ -256,7 +256,36 @@ func (s *Service) ResetPassword(ctx context.Context, token, newPassword string) 
 	if err := s.repo.UpdatePassword(ctx, *userID, pwHash); err != nil {
 		return err
 	}
-	return nil
+	// A reset must invalidate every existing refresh token (stolen-session recovery).
+	return s.repo.RevokeAllSessions(ctx, *userID)
+}
+
+var ErrInvalidCredentials2 = errors.New("current password is incorrect")
+var ErrWeakPassword = errors.New("new password does not meet requirements")
+
+// ChangePassword verifies the current password, stores the new hash and revokes all sessions.
+func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, current, next string) error {
+	if !httpx.ValidPassword(next) {
+		return ErrWeakPassword
+	}
+	u, err := s.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if u == nil || !u.IsActive {
+		return ErrInvalidCredentials2
+	}
+	if err := crypto.VerifyPassword(current, u.PasswordHash); err != nil {
+		return ErrInvalidCredentials2
+	}
+	pwHash, err := crypto.HashPassword(next)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.UpdatePassword(ctx, userID, pwHash); err != nil {
+		return err
+	}
+	return s.repo.RevokeAllSessions(ctx, userID)
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, token string) error {

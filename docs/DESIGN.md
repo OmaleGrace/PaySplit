@@ -25,7 +25,7 @@ The codebase follows a modular, package-oriented structure (clean/hexagonal-ish 
 - `users` - user accounts
 - `auth_sessions` - refresh token sessions (hashed refresh token)
 - `password_reset_tokens`, `email_verification_tokens` - hashed one-time tokens
-- `kyc_records` + `kyc_verification_events` - KYC status/history
+- `kyc_records` + `kyc_sessions` + `kyc_verification_events` - KYC status/history/hosted sessions
 - `wallets` - user wallets (main/savings) linked to ledger accounts
 - `beneficiaries` - payout destinations (bank details + Paystack recipient code)
 - `split_rules` - allocation rules (percentage/fixed/savings, priority, frequency)
@@ -126,16 +126,19 @@ This ensures we never credit wallets based on frontend confirmation alone.
 - Webhook events are stored in `webhook_events` with a unique `(provider, event_key)`.
 - Processing uses a claim/update step so duplicates are ignored safely.
 
-## KYC (Dojah)
+## KYC (Bytid)
 
-- Real sandbox API calls to Dojah NIN/BVN endpoints.
-- Verification results stored in `kyc_records` with masked ID (last4) and hashed ID number.
-- `kyc_verification_events` keeps an audit/history trail.
+- Real Bytid API calls (`https://api.bytid.com/v1`): `POST /identity/nin|bvn` for lookups, `POST /kyc/requests` + `GET /kyc/requests/{id}` for hosted verification (ID lookup + liveness + face match).
+- Tables: `kyc_records` (one row per user and ID type, history of provider/status/tier), `kyc_sessions` (hosted sessions, one open session per user enforced by a partial unique index), `kyc_verification_events` (audit trail), `webhook_events` (provider `bytid`).
+- Trust model: a user is verified only from data PaySplit fetched from Bytid with its API key. Webhooks are authenticated (HMAC-SHA256 over `"<t>.<raw body>"`, 5 minute window) and deduplicated by event id, but they are only a trigger: the decision always comes from `GET /kyc/requests/{id}`, and `hostedResultTrusted` re-checks the ID, face match, liveness and ID type instead of trusting one word.
+- Finalising a session is a single transaction that only succeeds while the session is still `pending`, so duplicate/late/out-of-order events and a webhook racing a status poll cannot apply a result twice or undo one.
+- `kyc_records` upserts never weaken a verified record (only an equal-or-higher verified tier replaces it); replaced records from another provider are logged as `kyc.record_superseded`.
 - Tiered limits:
   - Tier 0 (unverified): no disbursements
-  - Tier 1 (NIN verified): 500,000 NGN daily / 200,000 NGN single
-  - Tier 2 (BVN verified): 5,000,000 NGN daily / 2,000,000 NGN single
+  - Tier 1 (ID lookup matched): 500,000 NGN daily / 200,000 NGN single
+  - Tier 2 (live selfie face-matched to the ID): 5,000,000 NGN daily / 2,000,000 NGN single
 - Disbursement paths (split execution) require verified KYC.
+- Privacy: no raw NIN/BVN is stored for Bytid records; masked values and non-identifying provider metadata only.
 
 ## Security
 
@@ -151,13 +154,13 @@ This ensures we never credit wallets based on frontend confirmation alone.
 
 ## Background jobs
 
-- **Split scheduler**: periodic job checks active rules with daily/weekly/monthly frequency and executes an idempotent scheduled split per period (uses available main wallet balance).
-- **Transfer retry/reconcile worker**: lightweight periodic ticker (placeholder for reconciliation expansion). Transfer status is primarily reconciled via Paystack webhooks; failed initiations are reversed immediately.
+- **Salary splitting**: split execution is triggered by a confirmed pay-in webhook or an explicit user Run Now action. Expected payday is informational only; no calendar scheduler initiates allocations.
+- **Transfer reconciliation worker**: periodically asks Paystack for the status of pending/processing transfers. It does not blindly submit a second transfer when the outcome is uncertain. Confirmed failed/reversed outcomes restore reserved funds through an idempotent ledger reversal.
 
 ## Known limitations / production next steps
 
-- Add full integration tests using a real Postgres test instance (Testcontainers) and mocked Paystack/Dojah HTTP servers.
-- Add admin/reconciliation endpoints and a stronger transfer polling reconciler.
+- Add full integration tests using a real Postgres test instance (Testcontainers) and mocked Paystack/Bytid HTTP servers.
+- Add admin-initiated sandbox salary pay-in and provider-specific DVA provisioning; current admin endpoints and transfer reconciler are initial implementations.
 - Add per-user/per-route rate limits and distributed rate limiting (Redis) for multi-instance deployments.
 - Implement Paystack DVA creation when account supports it in test mode.
 - Add pagination totals/cursors and more granular audit events.

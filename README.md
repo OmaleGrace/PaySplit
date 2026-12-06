@@ -7,14 +7,16 @@ This repository implements the PaySplit Talent Nation Backend Engineer assessmen
 ## What’s implemented
 
 - **Auth**: register/login, Argon2id password hashing, JWT access + refresh tokens, refresh rotation, logout (session revocation), forgot/reset password, email verification.
-- **KYC (Dojah sandbox)**: NIN/BVN verification via real Dojah API calls, verification status/history, tiered transaction limits, disbursement blocking when not verified.
-- **Wallets**: main + savings wallets, balances derived from ledger, wallet transaction history/statements.
+- **KYC (Bytid)**: NIN/BVN lookup, hosted verification sessions with liveness + face match, signed webhooks, verification status/history, tiered transaction limits, disbursement blocking when not verified.
+- **Wallets**: main + savings wallets, ledger-derived balances, wallet transaction history, and rename/freeze/reactivate/close lifecycle controls.
 - **Beneficiaries**: CRUD, bank account resolution via Paystack, transfer recipient creation (Paystack).
-- **Split rules**: percentage/fixed/savings rules, priority, active toggle, pay-cycle frequency, preview endpoint, validation (no over-allocation).
-- **Split execution**: manual execution endpoint, automatic execution on confirmed Paystack deposit webhook, scheduled pay-cycle runner (daily/weekly/monthly), idempotent runs.
+- **Split rules**: monthly percentage/fixed/savings rules, deterministic priority, one rule per beneficiary/savings wallet, ownership validation, preview, and all-or-nothing insufficient-balance handling. Percentage rules use the original salary amount as their base.
+- **Split execution**: manual execution with mandatory idempotency keys and automatic execution after verified Paystack test-mode pay-ins. Expected payday is informational and never triggers an allocation by itself.
 - **Financial ledger**: double-entry ledger entries, immutable ledger entries, balanced postings, unique references, pending/success/failed statuses, reversal on failed transfers.
 - **Paystack (test mode)**: transaction initialize/verify, webhook signature verification, transfer recipient creation, transfers, transfer status updates via webhooks.
-- **Notifications**: in-app + transactional email notifications (Brevo/SMTP/Resend/noop). Best-effort delivery: email failures never interrupt financial transactions.
+- **Notifications**: in-app + transactional email notifications (Brevo/SMTP/Resend/noop), authenticated inbox listing, and read/unread controls. Best-effort delivery never interrupts financial transactions.
+- **Admin API**: database-authorised admin access, overview metrics, searchable/paginated user list, masked salary-account details, and salary pay-in history.
+- **Salary profile**: expected payday management and a salary-account status endpoint; account details remain explicitly unprovisioned until a provider confirms them.
 - **Security**: input validation, auth middleware, rate limiting, CORS, request IDs, safe errors, webhook signature verification, SQL parameterization (pgx).
 - **Docs**: OpenAPI spec, Postman collection, design/tool-choice docs, curl examples.
 
@@ -27,7 +29,7 @@ This repository implements the PaySplit Talent Nation Backend Engineer assessmen
 - **JWT** (golang-jwt/jwt/v5)
 - **Argon2id** (password hashing)
 - **Paystack test API** (payments/transfers)
-- **Dojah sandbox API** (KYC)
+- **Bytid API** (KYC: NIN/BVN, liveness, face match, hosted verification)
 - **Go test** (unit tests)
 
 See [docs/TOOLS.md](docs/TOOLS.md) for the rationale behind each choice.
@@ -45,12 +47,12 @@ internal/
   db/migrations/         # SQL migrations
   email/                 # email sender (noop/smtp/resend)
   httpx/                 # router, middleware, responses, validation
-  kyc/                   # Dojah client + KYC service/handlers
+  kyc/                   # Bytid client, KYC service, hosted sessions, webhook handler
   ledger/                # double-entry ledger service
   money/                 # kobo money helpers
   notify/                # notification persistence + sending
   payments/              # Paystack client, webhooks, payment handlers
-  splitter/              # split rule engine, runner, scheduler, handlers
+  splitter/              # split rule engine, runner, handlers
   transactions/          # transaction history/receipt/statement handlers
   wallet/                # wallet service/handlers
 api/                     # OpenAPI + Postman
@@ -80,7 +82,7 @@ Edit `.env` and set at least:
 For real sandbox integrations also set:
 
 - `PAYSTACK_SECRET_KEY` (Paystack **test** secret key, starts with `sk_test_...`)
-- `DOJAH_APP_ID` and `DOJAH_SECRET_KEY` (Dojah sandbox credentials)
+- `BYTID_API_KEY` (Bytid sandbox key, starts with `uvk_test_`) and `BYTID_WEBHOOK_SECRET` (the `whsec_...` signing secret of your Bytid webhook endpoint)
 
 > **Never** use Paystack live keys. This project is designed for sandbox/test mode only.
 
@@ -136,13 +138,15 @@ Base URL (local): `http://localhost:8080/api/v1`
 
 1. **Register** → creates user and default wallets (main + savings).
 2. **Login** → get access/refresh tokens.
-3. **Complete KYC** (Dojah sandbox) → required before beneficiary disbursements.
-4. **Add beneficiaries** (bank account resolved via Paystack when configured).
-5. **Create split rules** (percentage/fixed/savings).
-6. **Preview split** for an amount.
-7. **Fund wallet** via Paystack initialize + Paystack webhook (or simulate in test by calling webhook with a valid signature).
-8. **Automatic split** runs on confirmed deposit webhook; or trigger manually via `/splits/execute`.
-9. **View transactions/receipts/statements**.
+3. **Complete KYC** (Bytid hosted verification or supported ID lookup) → required before beneficiary disbursements.
+4. **Request a salary account** with `POST /salary/account/provision` and explicit consent. The endpoint requires verified adult eligibility and a Paystack account with DVA access.
+5. **Add beneficiaries** (bank account resolved via Paystack when configured).
+6. **Create monthly split rules** (percentage/fixed/savings) and preview an allocation.
+7. **Receive a confirmed payment into the dedicated salary account** → Paystack's signed `charge.success` event is verified, matched to the receiving account number, recorded as a salary pay-in, and triggers the split engine.
+8. **Run Now** when needed via `/splits/execute`, using an idempotency key that is reused for retries.
+9. **View transactions, receipts, CSV/PDF statements and notifications**.
+
+A generic Paystack one-time wallet pay-in is recorded as a wallet deposit; it is not classified as salary and does not automatically trigger salary split rules.
 
 ## Sandbox credentials & notes
 
@@ -163,27 +167,57 @@ You can use your existing Paystack test credentials via environment variables (n
 **Safety/behavior:**
 - **Never use live credentials.** The app rejects keys starting with `sk_live_`.
 - Transfers require Paystack test transfers to be enabled/funded on your account. If a transfer fails, the transfer is marked failed and reserved funds are reversed in-ledger (no silent money loss).
-- DVA is account-dependent; this implementation uses Paystack initialize + verified webhook confirmation as the reliable sandbox funding path (no fake collection).
+- The Paystack integration supports one-time test-mode pay-ins and verified webhooks, plus a customer-linked DVA provisioning request. DVA creation is provider/account dependent: Paystack documents availability for businesses that have completed its go-live process, and test accounts use `test-bank`. The endpoint reports pending/failed rather than inventing account details when Paystack does not confirm assignment. Provider requests left in an uncertain state require manual provider-side reconciliation; they are not automatically resubmitted.
 
-### Dojah (sandbox, required for real KYC verification)
+### Bytid (KYC: NIN/BVN, liveness, face match)
 
-The Dojah integration is implemented as a real API integration (no simulation). If you don't have credentials yet, keep the config empty and KYC will remain unverified.
+KYC uses the real [Bytid API](https://www.bytid.com/docs) (`https://api.bytid.com/v1`). Nothing is simulated: a user is marked verified **only** when Bytid's own API response confirms it. With no key configured, KYC reports "not configured" and users stay unverified.
 
-**How to obtain Dojah sandbox credentials:**
-1. Create an account at https://dojah.io/
-2. Complete onboarding and open the Dojah dashboard.
-3. Locate your sandbox API credentials (App ID and Secret/Private Key) in the dashboard developer/API credentials section.
-4. Copy the sandbox values into `.env`:
-   - `DOJAH_APP_ID=...`
-   - `DOJAH_SECRET_KEY=...`
-   - `DOJAH_BASE_URL=https://api.dojah.io` (default)
-5. Use Dojah sandbox test identity numbers from the Dojah docs/dashboard for verification requests.
+**1. Get credentials**
+1. Sign up at https://www.bytid.com/sign-up. A free sandbox key (`uvk_test_...`) is created for you; sandbox calls never touch real registries and are free.
+2. In the dashboard open **API keys** and copy the key into `BYTID_API_KEY`. If you restrict the key's scopes, it needs `identity` (lookups), `kyc` (hosted verification) and `liveness`/`read` as used. If you set an IP allowlist, allow your server's addresses.
+3. Going live is a key swap (`uvk_live_...`): live access must be approved by Bytid (`live_not_enabled` otherwise) and live checks are paid from a prepaid wallet (`insufficient_balance` when empty).
 
-**Important KYC behavior (no simulation):**
-- The API makes real Dojah sandbox calls for NIN/BVN verification.
-- If Dojah credentials are missing, verification fails with a clear configuration error and the user remains **unverified**.
-- Users are marked verified **only** when the provider confirms identity (match).
-- Disbursements/split executions that send money to beneficiaries are blocked unless the user is verified (tiered limits apply).
+**2. Register the webhook**
+1. In the Bytid dashboard open **Webhooks** and add an HTTPS endpoint (sandbox and live have separate endpoints):
+   `https://<your-host>/api/v1/webhooks/bytid`
+2. Copy the endpoint's signing secret (`whsec_...`) into `BYTID_WEBHOOK_SECRET`.
+3. Locally, expose your server with a tunnel (e.g. `ngrok http 8080`) and register the tunnel URL. Use the dashboard's **test** button: PaySplit answers `200 {"status":"ignored"}` for `webhook.test` once the signature checks out, which confirms the secret is right.
+4. Webhooks are an optimisation. If one is delayed or lost, `GET /kyc/sessions/{id}` asks Bytid for the current state, so users still get their result.
+
+**3. Environment variables**
+
+| Variable | Purpose |
+|---|---|
+| `BYTID_API_KEY` | API key (`uvk_test_...` sandbox, `uvk_live_...` live). Server-side only. |
+| `BYTID_BASE_URL` | Defaults to `https://api.bytid.com/v1`. |
+| `BYTID_WEBHOOK_SECRET` | Signing secret (`whsec_...`). Without it every webhook is rejected. |
+| `BYTID_REDIRECT_URL` | Optional https URL the customer returns to after the hosted flow. |
+| `BYTID_REQUIRE_NAME_MATCH` | Optional. Compare the name on the verified ID with the account name. Defaults to on for live keys, off for sandbox keys (all sandbox identities are "ADAEZE TEST OKAFOR"). |
+
+**4. How KYC works**
+
+| Path | Endpoint | Result |
+|---|---|---|
+| ID lookup | `POST /kyc/verify` (Bytid `POST /identity/nin` or `/identity/bvn`) | Tier 1 when Bytid finds the ID and confirms the supplied first and last name (and date of birth, if sent). |
+| Hosted verification | `POST /kyc/sessions` → user opens `verification_url` → `GET /kyc/sessions/{id}` (Bytid `POST /kyc/requests`) | Tier 2 when the customer's ID is found, a live selfie passes liveness and matches the ID photo. |
+
+Hosted flow: PaySplit creates the Bytid verification link and stores the session (one open session per user, so repeated calls never create or pay for a second one) → the user completes it on Bytid's page → Bytid sends `kyc.completed` and/or the app polls the session → PaySplit validates the signature, **fetches the result from Bytid's API with its own key**, re-checks every claim (ID verified, face matched, liveness passed) and only then writes the verification and grants the tier.
+
+Sandbox test IDs: an `id_number` ending in `00` is not found, `99` simulates a registry outage, `98` is verified but the face does not match, anything else is verified (identity: ADAEZE TEST OKAFOR, born 1990-01-15). The hosted page's sandbox flow is described in the Bytid docs.
+
+**5. Security properties**
+- Webhooks must carry a valid `Bytid-Signature` (HMAC-SHA256 of `"<t>.<raw body>"`, replay window 5 minutes); anything else gets `401` and is not stored or processed.
+- Events are stored in `webhook_events` (`provider='bytid'`) with a unique event id: duplicates are acknowledged and ignored, failed events are retried by Bytid (we answer 5xx), out-of-order events cannot change a finished session.
+- A failed or rejected attempt can never downgrade an existing verification.
+- Raw NIN/BVN numbers are never stored by the hosted flow (Bytid collects them); the lookup flow stores only the last 4 digits. Bytid-created records keep no ID hash. Sessions store the masked number Bytid returns and non-identifying metadata (no names, no images).
+- A session's `verification_url` is only returned to its owner while the session is pending, and is deleted when the session ends.
+
+**6. Limitations**
+- Standalone liveness sessions, standalone face match with an uploaded selfie, document checks, AML screening, driver's licence / voter's card / passport lookups and BVN iGree are available in the Bytid API but are not exposed by PaySplit. The hosted flow already performs liveness and face match, and avoids PaySplit handling selfie images.
+- Bytid's documentation does not spell out the exact `data` of the `kyc.completed` event, so PaySplit reads only `id`/`reference` from it and takes everything else from `GET /kyc/requests/{id}`.
+- Tier policy: lookup = tier 1, face-matched hosted verification = tier 2 (previously NIN = 1, BVN = 2). Existing records are untouched.
+- Rejected sandbox/live checks cost nothing except BVN/NIN "not found" lookups (a flat ₦50 each in live mode, per Bytid).
 
 ### Email (Brevo / SMTP / Resend)
 
@@ -247,7 +281,7 @@ A `render.yaml` is provided.
    - `JWT_SECRET`
    - `PAYSTACK_SECRET_KEY` (test)
    - `PAYSTACK_WEBHOOK_SECRET` (optional)
-   - `DOJAH_APP_ID`, `DOJAH_SECRET_KEY`
+   - `BYTID_API_KEY`, `BYTID_WEBHOOK_SECRET` (and optionally `BYTID_BASE_URL`, `BYTID_REDIRECT_URL`)
    - `APP_BASE_URL` (your Render URL)
 3. Build command: `go build -o bin/paysplit ./cmd/api`
 4. Start command: `./bin/paysplit`
@@ -268,3 +302,51 @@ The app listens on the `PORT` env var provided by Render and exposes `GET /healt
 ## License
 
 Assessment project.
+
+
+## PaySplit v1 financial behavior
+
+- Split rules are monthly only. Expected payday is stored as informational profile data and never triggers an allocation on its own.
+- A confirmed pay-in to the user's active dedicated salary account is the automatic split trigger. Generic one-time wallet deposits are recorded but are not classified as salary.
+- Percentage rules are calculated from the original confirmed salary amount, not the balance remaining after earlier rules.
+- Fixed and percentage allocations are all-or-nothing. An unaffordable rule is skipped and its requested amount/reason is stored in the split run; later priority rules may still be considered if funds remain.
+- Unallocated remainder stays in the main wallet. The app does not automatically allocate the remainder.
+- Wallet targets do not lock funds. Manual external wallet funding and direct external wallet withdrawals are not part of v1.
+- Wallet-to-salary-account movement is not exposed unless a provider explicitly supports it and a separate implementation is verified.
+
+## Additional API routes added in this build
+
+All routes below are under `/api/v1` and require a Bearer access token unless noted.
+
+| Route | Purpose |
+|---|---|
+| `GET /salary/account` | Expected payday and masked salary-account provisioning status |
+| `POST /salary/account/provision` | Request a Paystack DVA with `{"consent":true}`; requires verified adult KYC, DOB, phone, explicit consent and provider eligibility |
+| `PUT /salary/expected-payday` | Set or clear expected payday (1–31); informational only |
+| `GET /notifications` | List in-app notifications |
+| `POST /notifications/{id}/read` | Mark one notification as read |
+| `POST /notifications/read-all` | Mark all notifications as read |
+| `PATCH /wallets/{id}` | Rename, freeze, reactivate, or safely close a wallet |
+| `GET /admin/overview` | Admin metrics |
+| `GET /admin/users?q=&limit=&offset=` | Search and paginate users |
+| `GET /admin/users/{id}` | User details with masked salary account |
+| `GET /admin/salary-payins` | Salary pay-in history |
+
+Admin access is checked against `users.is_admin` on every request. To promote an existing account, edit the email in `scripts/bootstrap_admin.sql`, then run it against the production database through your trusted database console. Never expose the SQL script or grant admin access to an untrusted account. The admin signs in through the regular login endpoint and uses the resulting access token.
+
+Manual `POST /splits/execute` requests must include an `idempotency_key` in the JSON body or an `Idempotency-Key` HTTP header. Clients must reuse the same key when retrying the same request.
+
+## Deployment with Docker
+
+The repository includes a multi-stage `Dockerfile` and a Render Docker service definition. Configure all secrets as platform environment variables; do not upload `.env`. In production, set `APP_BASE_URL` to HTTPS and `CORS_ALLOWED_ORIGINS` to the exact frontend origin(s), comma-separated. Wildcard CORS is rejected in production.
+
+## Assessment implementation boundaries
+
+This ZIP is a backend implementation and does not include a frontend or Figma deliverable. The following provider-dependent/unfinished items must be completed and verified before real-money production use:
+
+- Production DVA account eligibility/approval and operational reconciliation of provider requests that remain pending after a timeout.
+- Admin-initiated salary pay-in flow through a confirmed provider account (the admin API currently exposes history, not a fake pay-in operation).
+- Provider-backed transfer reconciliation is implemented as status verification only; automatic resubmission is intentionally not performed when the provider outcome is uncertain.
+- External KYC/payment provider credentials, account eligibility, webhook registration, sandbox end-to-end tests, production security review, and operational monitoring.
+
+No live-money credentials should be configured in this assessment build. Use provider sandbox credentials only.

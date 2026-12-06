@@ -154,3 +154,14 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+func (r *Repository) Update(ctx context.Context, userID, walletID uuid.UUID, name string, status WalletStatus) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE wallets SET name=$3,status=$4,updated_at=NOW() WHERE id=$1 AND user_id=$2`, walletID, userID, name, status)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

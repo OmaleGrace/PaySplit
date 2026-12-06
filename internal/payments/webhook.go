@@ -120,7 +120,12 @@ func (h *WebhookHandler) handleChargeSuccess(ctx context.Context, data json.RawM
 		Customer  struct {
 			Email string `json:"email"`
 		} `json:"customer"`
-		Metadata map[string]any `json:"metadata"`
+		Metadata      map[string]any `json:"metadata"`
+		Authorization struct {
+			Channel                   string `json:"channel"`
+			ReceiverBankAccountNumber string `json:"receiver_bank_account_number"`
+			ReceiverBank              string `json:"receiver_bank"`
+		} `json:"authorization"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return fmt.Errorf("decode charge payload: %w", err)
@@ -154,6 +159,43 @@ func (h *WebhookHandler) handleChargeSuccess(ctx context.Context, data json.RawM
 		return err
 	}
 
+	// Only a payment matched to the user's active dedicated salary account is
+	// treated as salary and automatically split. Generic wallet pay-ins remain
+	// ledger deposits but do not trigger salary rules.
+	var salaryAccountID *uuid.UUID
+	var salaryAccountOwner uuid.UUID
+	accountNumber := strings.TrimSpace(payload.Authorization.ReceiverBankAccountNumber)
+	if accountNumber != "" {
+		var id uuid.UUID
+		lookupErr := h.pool.QueryRow(ctx, `SELECT id,user_id FROM salary_accounts WHERE account_number=$1 AND status='active'`, accountNumber).Scan(&id, &salaryAccountOwner)
+		if lookupErr == nil {
+			salaryAccountID = &id
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
+			return lookupErr
+		}
+	}
+	// Admin-initiated sandbox pay-in: the run row is the trust anchor (reference, user and amount must all
+	// match what we recorded when we initialised the transaction), never the metadata alone.
+	var adminRunID *uuid.UUID
+	if raw, ok := verified.Metadata["admin_payin_run_id"].(string); ok && salaryAccountID == nil {
+		if rid, perr := uuid.Parse(raw); perr == nil {
+			var saID uuid.UUID
+			qerr := h.pool.QueryRow(ctx, `SELECT salary_account_id FROM admin_payin_runs WHERE id=$1 AND provider_reference=$2 AND user_id=$3 AND amount_kobo=$4 AND status IN ('initiated','confirmed')`,
+				rid, verified.Reference, userID, amount).Scan(&saID)
+			if qerr == nil {
+				adminRunID = &rid
+				salaryAccountID = &saID
+				salaryAccountOwner = userID
+			} else if !errors.Is(qerr, pgx.ErrNoRows) {
+				return qerr
+			}
+		}
+	}
+	if salaryAccountID != nil && salaryAccountOwner != userID {
+		return fmt.Errorf("salary account owner does not match verified payment customer")
+	}
+
 	// Idempotent deposit posting by source reference.
 	existing, err := h.ledger.GetTransactionBySource(ctx, "paystack", verified.Reference)
 	if err != nil {
@@ -168,20 +210,43 @@ func (h *WebhookHandler) handleChargeSuccess(ctx context.Context, data json.RawM
 		_ = h.ledger.UpdateTransactionStatus(ctx, existing.ID, ledger.TxSuccessful)
 	}
 
-	// Trigger split (idempotent by deposit reference).
-	if h.splitter != nil {
-		_, err := h.splitter.ExecuteForDeposit(ctx, userID, amount, currency, verified.Reference)
+	// Record and split only confirmed salary credits to the user's dedicated account.
+	if salaryAccountID != nil {
+		var ledgerTxID uuid.UUID
+		if err := h.pool.QueryRow(ctx, `SELECT id FROM ledger_transactions WHERE source_provider='paystack' AND source_reference=$1`, verified.Reference).Scan(&ledgerTxID); err != nil {
+			return err
+		}
+		_, err = h.pool.Exec(ctx, `INSERT INTO salary_payins(user_id,salary_account_id,provider,provider_reference,amount_kobo,currency,status,confirmed_at,ledger_transaction_id) VALUES($1,$2,'paystack',$3,$4,$5,'confirmed',NOW(),$6) ON CONFLICT(provider,provider_reference) DO NOTHING`, userID, *salaryAccountID, verified.Reference, amount, currency, ledgerTxID)
 		if err != nil {
-			slog.Error("split execution after deposit failed", "user_id", userID, "reference", verified.Reference, "error", err)
-			// Don't fail webhook; split can be retried manually/scheduler.
+			return err
+		}
+		if adminRunID != nil {
+			_, _ = h.pool.Exec(ctx, `UPDATE admin_payin_runs SET status='confirmed', confirmed_at=COALESCE(confirmed_at,NOW()), salary_payin_id=(SELECT id FROM salary_payins WHERE provider='paystack' AND provider_reference=$2) WHERE id=$1`, *adminRunID, verified.Reference)
+		}
+		if h.splitter != nil {
+			_, splitErr := h.splitter.ExecuteForDeposit(ctx, userID, amount, currency, verified.Reference)
+			if splitErr != nil {
+				slog.Error("salary split execution after confirmed pay-in failed", "user_id", userID, "reference", verified.Reference, "error", splitErr)
+			}
+			var splitRunID uuid.UUID
+			if scanErr := h.pool.QueryRow(ctx, `SELECT id FROM split_runs WHERE idempotency_key=$1`, "deposit:"+verified.Reference).Scan(&splitRunID); scanErr == nil {
+				_, _ = h.pool.Exec(ctx, `UPDATE salary_payins SET split_run_id=$2 WHERE provider='paystack' AND provider_reference=$1`, verified.Reference, splitRunID)
+				if adminRunID != nil {
+					_, _ = h.pool.Exec(ctx, `UPDATE admin_payin_runs SET split_run_id=$2 WHERE id=$1`, *adminRunID, splitRunID)
+				}
+			}
 		}
 	}
 
 	if h.notifier != nil {
 		var email string
 		_ = h.pool.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, userID).Scan(&email)
-		title := "PaySplit: deposit received"
+		title := "PaySplit: pay-in received"
 		body := fmt.Sprintf("We received %s in your PaySplit wallet. Reference: %s", money.FormatNGN(money.Kobo(amount)), verified.Reference)
+		if salaryAccountID != nil {
+			title = "PaySplit: salary received"
+			body = fmt.Sprintf("Your salary payment of %s was confirmed. Your split rules have been processed. Reference: %s", money.FormatNGN(money.Kobo(amount)), verified.Reference)
+		}
 		h.notifier.Send(ctx, userID, notify.ChannelEmail, "deposit.success", title, body, map[string]any{"reference": verified.Reference, "amount_kobo": amount}, email)
 		h.notifier.Send(ctx, userID, notify.ChannelInApp, "deposit.success", title, body, map[string]any{"reference": verified.Reference, "amount_kobo": amount}, "")
 	}
@@ -294,10 +359,27 @@ func (h *WebhookHandler) handleTransferEvent(ctx context.Context, event string, 
 		case "success":
 			_ = h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxSuccessful)
 		case "failed", "reversed":
-			// Reverse funds back to wallet: create reversal ledger tx (idempotent by reference)
-			_ = h.reverseFailedTransfer(ctx, payload.Reference)
-			_ = h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxFailed)
+			// Mark the original reservation failed only after the idempotent reversal posts.
+			if err := h.reverseFailedTransfer(ctx, payload.Reference); err != nil {
+				return err
+			}
+			if err := h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxFailed); err != nil {
+				return err
+			}
 		}
+	}
+
+	// Keep the parent run status in sync with the reconciled item states.
+	var splitRunID *uuid.UUID
+	_ = h.pool.QueryRow(ctx, `SELECT split_run_id FROM transfers WHERE reference=$1`, payload.Reference).Scan(&splitRunID)
+	if splitRunID != nil {
+		_, _ = h.pool.Exec(ctx, `UPDATE split_runs sr SET status=CASE
+			WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN 'processing'
+			WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('failed','reversed')) AND EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='success') THEN 'partial'
+			WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('failed','reversed')) THEN 'failed'
+			ELSE 'completed' END,
+			completed_at=CASE WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN NULL ELSE NOW() END,
+			updated_at=NOW() WHERE sr.id=$1`, *splitRunID)
 	}
 
 	// Notify

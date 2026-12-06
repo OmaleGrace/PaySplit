@@ -69,16 +69,20 @@ func (rl *RateLimiter) allow(key string) bool {
 }
 
 func clientIP(r *http.Request) string {
-	// Prefer X-Forwarded-For first value when behind proxy (Render).
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		// take first
-		for i := 0; i < len(xff); i++ {
+	// Behind a single trusted proxy (Render) the proxy appends the connecting address, so the
+	// RIGHTMOST X-Forwarded-For entry is the one we can trust. The leftmost is client-controlled and
+	// would let an attacker rotate it to dodge rate limits.
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		last := xff
+		for i := len(xff) - 1; i >= 0; i-- {
 			if xff[i] == ',' {
-				return stringsTrim(xff[:i])
+				last = xff[i+1:]
+				break
 			}
 		}
-		return stringsTrim(xff)
+		if ip := stringsTrim(last); ip != "" {
+			return ip
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil {
@@ -86,6 +90,9 @@ func clientIP(r *http.Request) string {
 	}
 	return r.RemoteAddr
 }
+
+// ClientIP exposes the trusted client address to other packages.
+func ClientIP(r *http.Request) string { return clientIP(r) }
 
 func stringsTrim(s string) string {
 	// small inline trim to avoid extra import

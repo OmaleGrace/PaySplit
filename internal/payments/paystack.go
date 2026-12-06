@@ -249,3 +249,57 @@ func VerifyWebhookSignature(body []byte, signature string, secret string) bool {
 	}
 	return v == 0
 }
+
+// PaystackCustomer is the customer record required before assigning a DVA.
+type PaystackCustomer struct {
+	CustomerCode string `json:"customer_code"`
+}
+
+type CreateCustomerRequest struct {
+	Email     string `json:"email"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+	Phone     string `json:"phone"`
+}
+
+func (c *PaystackClient) CreateCustomer(ctx context.Context, req CreateCustomerRequest) (*PaystackCustomer, error) {
+	var out PaystackCustomer
+	if err := c.do(ctx, http.MethodPost, "/customer", req, &out); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out.CustomerCode) == "" {
+		return nil, fmt.Errorf("paystack customer response did not include customer_code")
+	}
+	return &out, nil
+}
+
+type DedicatedAccountRequest struct {
+	Customer      string `json:"customer"`
+	PreferredBank string `json:"preferred_bank,omitempty"`
+}
+type DedicatedAccountResponse struct {
+	ID            int64  `json:"id"`
+	AccountName   string `json:"account_name"`
+	AccountNumber string `json:"account_number"`
+	Assigned      bool   `json:"assigned"`
+	Active        bool   `json:"active"`
+	Currency      string `json:"currency"`
+	Bank          struct {
+		Name string `json:"name"`
+		Slug string `json:"slug"`
+	} `json:"bank"`
+	Customer struct {
+		CustomerCode string `json:"customer_code"`
+	} `json:"customer"`
+}
+
+func (c *PaystackClient) CreateDedicatedAccount(ctx context.Context, req DedicatedAccountRequest) (*DedicatedAccountResponse, error) {
+	var out DedicatedAccountResponse
+	if err := c.do(ctx, http.MethodPost, "/dedicated_account", req, &out); err != nil {
+		return nil, err
+	}
+	if !out.Assigned || !out.Active || strings.TrimSpace(out.AccountNumber) == "" {
+		return nil, fmt.Errorf("paystack did not confirm an active dedicated account")
+	}
+	return &out, nil
+}

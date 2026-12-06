@@ -93,3 +93,25 @@ func TestCompute_Invariant(t *testing.T) {
 		t.Fatalf("invariant broken: %+v", resp)
 	}
 }
+
+func TestComputeWithAvailable_UsesOriginalSalaryForPercentAndSkipsUnaffordableFixed(t *testing.T) {
+	eng := NewEngine()
+	percentage := ptrInt(2000) // 20% of original 10,000 = 2,000
+	rules := []SplitRule{
+		{ID: uuid.New(), Name: "Fixed first", RuleType: RuleFixed, DestinationType: DestInternal, FixedAmountKobo: ptrI64(7000), Priority: 1, IsActive: true},
+		{ID: uuid.New(), Name: "Percent second", RuleType: RulePercentage, DestinationType: DestInternal, PercentBPS: percentage, Priority: 2, IsActive: true},
+	}
+	got, err := eng.ComputeWithAvailable(10000, 2500, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Allocations) != 1 || got.Allocations[0].RuleName != "Percent second" || got.Allocations[0].AmountKobo != 2000 {
+		t.Fatalf("unexpected allocations: %+v", got.Allocations)
+	}
+	if got.AllocatedAmountKobo != 2000 || got.RemainderAmountKobo != 8000 {
+		t.Fatalf("unexpected totals: %+v", got)
+	}
+	if len(got.Warnings) != 1 {
+		t.Fatalf("expected one skipped-rule warning, got %v", got.Warnings)
+	}
+}
