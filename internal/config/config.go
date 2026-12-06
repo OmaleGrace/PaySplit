@@ -59,33 +59,33 @@ func Load() (Config, error) {
 		AppEnv:      getEnv("APP_ENV", "development"),
 		Port:        getEnv("PORT", "8080"),
 		AppBaseURL:  getEnv("APP_BASE_URL", "http://localhost:8080"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
+		DatabaseURL: cleanEnv("DATABASE_URL"),
 
-		JWTSecret:        os.Getenv("JWT_SECRET"),
+		JWTSecret:        cleanEnv("JWT_SECRET"),
 		JWTAccessTTL:     getDurationMinutes("JWT_ACCESS_TTL_MIN", 15),
 		JWTRefreshTTL:    getDurationHours("JWT_REFRESH_TTL_HOURS", 24*7),
 		PasswordResetTTL: getDurationMinutes("PASSWORD_RESET_TTL_MIN", 30),
 		EmailVerifyTTL:   getDurationHours("EMAIL_VERIFY_TTL_HOURS", 24),
 
-		PaystackSecretKey:        os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackSecretKey:        cleanEnv("PAYSTACK_SECRET_KEY"),
 		PaystackBaseURL:          getEnv("PAYSTACK_BASE_URL", "https://api.paystack.co"),
-		PaystackWebhookSecret:    os.Getenv("PAYSTACK_WEBHOOK_SECRET"),
+		PaystackWebhookSecret:    cleanEnv("PAYSTACK_WEBHOOK_SECRET"),
 		PaystackDVAPreferredBank: getEnv("PAYSTACK_DVA_PREFERRED_BANK", "test-bank"),
 
-		BytidAPIKey:        strings.TrimSpace(os.Getenv("BYTID_API_KEY")),
+		BytidAPIKey:        strings.TrimSpace(cleanEnv("BYTID_API_KEY")),
 		BytidBaseURL:       getEnv("BYTID_BASE_URL", "https://api.bytid.com/v1"),
-		BytidWebhookSecret: strings.TrimSpace(os.Getenv("BYTID_WEBHOOK_SECRET")),
-		BytidRedirectURL:   strings.TrimSpace(os.Getenv("BYTID_REDIRECT_URL")),
+		BytidWebhookSecret: strings.TrimSpace(cleanEnv("BYTID_WEBHOOK_SECRET")),
+		BytidRedirectURL:   strings.TrimSpace(cleanEnv("BYTID_REDIRECT_URL")),
 
 		EmailProvider: strings.ToLower(getEnv("EMAIL_PROVIDER", "noop")), // noop | smtp | resend | brevo
 		EmailFrom:     getEnv("EMAIL_FROM", "PaySplit <no-reply@paysplit.local>"),
-		SMTPHost:      os.Getenv("SMTP_HOST"),
+		SMTPHost:      cleanEnv("SMTP_HOST"),
 		SMTPPort:      getInt("SMTP_PORT", 587),
-		SMTPUsername:  os.Getenv("SMTP_USERNAME"),
-		SMTPPassword:  os.Getenv("SMTP_PASSWORD"),
-		ResendAPIKey:  os.Getenv("RESEND_API_KEY"),
+		SMTPUsername:  cleanEnv("SMTP_USERNAME"),
+		SMTPPassword:  cleanEnv("SMTP_PASSWORD"),
+		ResendAPIKey:  cleanEnv("RESEND_API_KEY"),
 		ResendBaseURL: getEnv("RESEND_BASE_URL", "https://api.resend.com"),
-		BrevoAPIKey:   os.Getenv("BREVO_API_KEY"),
+		BrevoAPIKey:   cleanEnv("BREVO_API_KEY"),
 		BrevoBaseURL:  getEnv("BREVO_BASE_URL", "https://api.brevo.com"),
 
 		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173")),
@@ -232,4 +232,23 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+// cleanEnv reads an environment variable and strips characters that commonly sneak in when
+// secrets are pasted into a dashboard: surrounding whitespace/newlines, wrapping quotes,
+// and invisible characters such as zero-width spaces or non-breaking spaces.
+func cleanEnv(key string) string {
+	v := os.Getenv(key)
+	v = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\u200b', r == '\u200c', r == '\u200d', r == '\ufeff', r == '\u00a0':
+			return -1
+		case r < 32 || r == 127:
+			return -1
+		}
+		return r
+	}, v)
+	v = strings.TrimSpace(v)
+	v = strings.Trim(v, "\"'")
+	return strings.TrimSpace(v)
 }
