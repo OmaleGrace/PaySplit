@@ -18,7 +18,11 @@ type Handler struct {
 	pool          *pgxpool.Pool
 	paystack      *payments.PaystackClient
 	preferredBank string
+	simulate      bool
 }
+
+// WithSimulatedFallback enables the labelled sandbox fallback (only ever wired with an sk_test_ key).
+func (h *Handler) WithSimulatedFallback(on bool) *Handler { h.simulate = on; return h }
 
 func NewHandler(p *pgxpool.Pool, paystack *payments.PaystackClient, preferredBank string) *Handler {
 	return &Handler{pool: p, paystack: paystack, preferredBank: preferredBank}
@@ -44,6 +48,10 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 			masked = "••••" + masked[len(masked)-4:]
 		}
 		account = map[string]any{"id": id, "provider": provider, "account_name": accountName, "account_number_masked": masked, "bank_name": bankName, "currency": currency, "status": status}
+		if provider == SimulatedProvider {
+			account["simulated"] = true
+			account["notice"] = SimulatedNotice
+		}
 	} else {
 		var provisioningStatus string
 		if e := h.pool.QueryRow(r.Context(), `SELECT status FROM salary_account_provisioning WHERE user_id=$1`, uid).Scan(&provisioningStatus); e == nil {
@@ -174,6 +182,16 @@ func (h *Handler) Provision(w http.ResponseWriter, r *http.Request) {
 	}
 	if state == "failed" {
 		_ = tx.Rollback(r.Context())
+		var reason string
+		_ = h.pool.QueryRow(r.Context(), `SELECT COALESCE(failure_reason,'') FROM salary_account_provisioning WHERE user_id=$1`, uid).Scan(&reason)
+		if h.simulate && DVANotAvailable(reason) {
+			if err := h.createSimulated(r.Context(), uid, fullName, reason); err != nil {
+				httpx.InternalError(w, r, err)
+				return
+			}
+			h.Get(w, r)
+			return
+		}
 		httpx.Error(w, r, http.StatusConflict, "provisioning_failed", "Salary account provisioning needs provider/support review; it will not be retried automatically", nil)
 		return
 	}
@@ -227,6 +245,14 @@ func (h *Handler) Provision(w http.ResponseWriter, r *http.Request) {
 
 	if shouldCallDVA {
 		account, providerErr := h.paystack.CreateDedicatedAccount(r.Context(), payments.DedicatedAccountRequest{Customer: customerCode, PreferredBank: h.preferredBank})
+		if providerErr != nil && h.simulate && DVANotAvailable(providerErr.Error()) {
+			if err := h.createSimulated(r.Context(), uid, fullName, providerErr.Error()); err != nil {
+				httpx.InternalError(w, r, err)
+				return
+			}
+			h.Get(w, r)
+			return
+		}
 		if providerErr != nil {
 			_, _ = h.pool.Exec(r.Context(), `UPDATE salary_account_provisioning SET status='failed',step='failed',failure_reason=$2 WHERE user_id=$1`, uid, providerErr.Error())
 			httpx.Error(w, r, http.StatusBadGateway, "provider_error", "The provider did not confirm a dedicated salary account. Review the provider dashboard before retrying.", nil)

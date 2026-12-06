@@ -113,7 +113,7 @@ func main() {
 	txHandler := transactions.NewHandler(pool)
 	adminHandler := admin.NewHandler(pool, paystackClient, auditLogger, cfg.AppBaseURL)
 	notificationHandler := notifications.NewHandler(pool)
-	salaryHandler := salary.NewHandler(pool, paystackClient, cfg.PaystackDVAPreferredBank)
+	salaryHandler := salary.NewHandler(pool, paystackClient, cfg.PaystackDVAPreferredBank).WithSimulatedFallback(cfg.SandboxSimulatedSalaryAccount && strings.HasPrefix(cfg.PaystackSecretKey, "sk_test_"))
 
 	// Router
 	r := httpx.NewRouter(httpx.RouterConfig{

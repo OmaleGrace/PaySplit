@@ -46,7 +46,10 @@ type Config struct {
 	BrevoBaseURL  string
 
 	CORSAllowedOrigins []string
-	RateLimitPerMinute int
+	// When Paystack refuses a dedicated virtual account because the feature is not enabled on a TEST
+	// integration, create a clearly-labelled simulated collection account instead.
+	SandboxSimulatedSalaryAccount bool
+	RateLimitPerMinute            int
 
 	TransferReconcileInterval time.Duration
 }
@@ -88,8 +91,9 @@ func Load() (Config, error) {
 		BrevoAPIKey:   cleanEnv("BREVO_API_KEY"),
 		BrevoBaseURL:  getEnv("BREVO_BASE_URL", "https://api.brevo.com"),
 
-		CORSAllowedOrigins: splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173")),
-		RateLimitPerMinute: getInt("RATE_LIMIT_PER_MINUTE", 120),
+		SandboxSimulatedSalaryAccount: getBool("SANDBOX_SIMULATED_SALARY_ACCOUNT", false),
+		CORSAllowedOrigins:            splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173")),
+		RateLimitPerMinute:            getInt("RATE_LIMIT_PER_MINUTE", 120),
 
 		TransferReconcileInterval: getDurationSeconds("TRANSFER_RECONCILE_INTERVAL_SEC", 60),
 	}
