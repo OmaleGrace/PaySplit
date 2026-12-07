@@ -162,7 +162,7 @@ func (s *Service) GetAccountBalance(ctx context.Context, accountID uuid.UUID) (i
 			ELSE 0 END), 0)
 		FROM ledger_entries e
 		JOIN ledger_transactions t ON t.id = e.ledger_transaction_id
-		WHERE e.account_id=$1 AND t.status IN ('pending','successful')
+		WHERE e.account_id=$1 AND t.status IN ('pending','successful','reversed')
 	`, accountID, string(acctType)).Scan(&balance)
 	return balance, err
 }
@@ -259,7 +259,7 @@ func (s *Service) PostTransaction(ctx context.Context, in CreateTransactionInput
 					ELSE 0 END), 0)
 				FROM ledger_entries le
 				JOIN ledger_transactions lt ON lt.id = le.ledger_transaction_id
-				WHERE le.account_id=$1 AND lt.status IN ('pending','successful')
+				WHERE le.account_id=$1 AND lt.status IN ('pending','successful','reversed')
 			`, e.AccountID, acctType).Scan(&bal); err != nil {
 				return err
 			}

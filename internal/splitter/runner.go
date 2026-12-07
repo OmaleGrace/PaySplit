@@ -377,7 +377,7 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 				if revErr := r.reverseFailedTransferByReference(ctx, p.Reference); revErr != nil {
 					slog.Error("definitively rejected transfer reversal failed", "reference", p.Reference, "error", revErr)
 				} else {
-					_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, p.ItemID)
+					_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='reversed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, p.ItemID)
 					r.notifyTransferFailure(ctx, userID, p.Reference, p.AmountKobo, err.Error())
 				}
 			} else {
@@ -411,6 +411,7 @@ func (r *Runner) execute(ctx context.Context, userID, walletID, walletLedgerAcco
 	}
 	_, _ = r.pool.Exec(ctx, `UPDATE split_runs SET status=$2::split_run_status, completed_at=CASE WHEN $2::split_run_status IN ('completed','partial','failed') THEN NOW() ELSE completed_at END, updated_at=NOW() WHERE id=$1`, run.ID, finalStatus)
 	run.Status = finalStatus
+	_, _ = r.pool.Exec(ctx, runTotalsSQL, run.ID)
 
 	// Notify (best-effort)
 	r.notifySplitResult(ctx, userID, run)
@@ -473,7 +474,7 @@ func (r *Runner) executeTransfer(ctx context.Context, userID uuid.UUID, p pendin
 		if err := r.reverseFailedTransferByReference(ctx, p.Reference); err != nil {
 			return fmt.Errorf("reverse provider-declined transfer: %w", err)
 		}
-		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1)`, p.ItemID)
+		_, _ = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='reversed', updated_at=NOW() WHERE id = (SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, p.ItemID)
 	}
 	return nil
 }
@@ -680,7 +681,7 @@ func (r *Runner) getAccountBalanceTx(ctx context.Context, tx pgx.Tx, accountID u
 			WHEN direction='debit' AND $2 IN ('liability','equity','revenue') THEN -amount_kobo
 			ELSE 0 END), 0)
 		FROM ledger_entries e JOIN ledger_transactions t ON t.id=e.ledger_transaction_id
-		WHERE e.account_id=$1 AND t.status IN ('pending','successful')
+		WHERE e.account_id=$1 AND t.status IN ('pending','successful','reversed')
 	`, accountID, acctType).Scan(&bal)
 	return bal, err
 }
@@ -780,7 +781,7 @@ func (r *Runner) ReconcileTransfer(ctx context.Context, transferID uuid.UUID) er
 			if err := r.reverseFailedTransferByReference(ctx, reference); err != nil {
 				return err
 			}
-			if _, err := r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID); err != nil {
+			if _, err := r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='reversed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID); err != nil {
 				return err
 			}
 		}
@@ -816,7 +817,7 @@ func (r *Runner) ReconcileTransfer(ctx context.Context, transferID uuid.UUID) er
 			if err := r.reverseFailedTransferByReference(ctx, reference); err != nil {
 				return fmt.Errorf("reverse unrecoverable transfer %s: %w", reference, err)
 			}
-			_, err = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='failed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID)
+			_, err = r.pool.Exec(ctx, `UPDATE ledger_transactions SET status='reversed',updated_at=NOW() WHERE id=(SELECT ledger_transaction_id FROM split_run_items WHERE id=$1) AND status='pending'`, *itemID)
 			if err != nil {
 				return err
 			}
@@ -837,5 +838,19 @@ func (r *Runner) refreshSplitRunStatus(ctx context.Context, runID uuid.UUID) err
 		ELSE 'completed' END,
 		completed_at=CASE WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN NULL ELSE NOW() END,
 		updated_at=NOW() WHERE sr.id=$1`, runID)
+	if err != nil {
+		return err
+	}
+	_, err = r.pool.Exec(ctx, runTotalsSQL, runID)
 	return err
 }
+
+// runTotalsSQL recomputes a split run's allocated and remainder amounts from the real item
+// outcomes, so failed or reversed transfers are never counted as successful allocations.
+// Allocated = items that succeeded. Remainder = salary still in the account, i.e. the total
+// minus succeeded items and minus transfers that are still reserved (pending/processing).
+const runTotalsSQL = `UPDATE split_runs sr SET
+	allocated_amount_kobo = COALESCE((SELECT SUM(i.amount_kobo) FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='success'),0),
+	remainder_amount_kobo = sr.total_amount_kobo - COALESCE((SELECT SUM(i.amount_kobo) FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('success','pending','processing')),0),
+	updated_at = NOW()
+WHERE sr.id=$1`

@@ -359,11 +359,12 @@ func (h *WebhookHandler) handleTransferEvent(ctx context.Context, event string, 
 		case "success":
 			_ = h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxSuccessful)
 		case "failed", "reversed":
-			// Mark the original reservation failed only after the idempotent reversal posts.
+			// Mark the original reservation reversed only after the idempotent reversal posts. It must stay
+			// counted in balances (status 'reversed'), because the reversal entry offsets it exactly once.
 			if err := h.reverseFailedTransfer(ctx, payload.Reference); err != nil {
 				return err
 			}
-			if err := h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxFailed); err != nil {
+			if err := h.ledger.UpdateTransactionStatus(ctx, *ltxID, ledger.TxReversed); err != nil {
 				return err
 			}
 		}
@@ -379,6 +380,8 @@ func (h *WebhookHandler) handleTransferEvent(ctx context.Context, event string, 
 			WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('failed','reversed')) THEN 'failed'
 			ELSE 'completed' END,
 			completed_at=CASE WHEN EXISTS(SELECT 1 FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('pending','processing')) THEN NULL ELSE NOW() END,
+			allocated_amount_kobo=COALESCE((SELECT SUM(i.amount_kobo) FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status='success'),0),
+			remainder_amount_kobo=sr.total_amount_kobo-COALESCE((SELECT SUM(i.amount_kobo) FROM split_run_items i WHERE i.split_run_id=sr.id AND i.status IN ('success','pending','processing')),0),
 			updated_at=NOW() WHERE sr.id=$1`, *splitRunID)
 	}
 
