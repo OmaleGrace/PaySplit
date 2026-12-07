@@ -15,8 +15,8 @@ This repository implements the PaySplit Talent Nation Backend Engineer assessmen
 - **Financial ledger**: double-entry ledger entries, immutable ledger entries, balanced postings, unique references, pending/success/failed statuses, and reversals only after definitive provider rejection or confirmed failure.
 - **Paystack (test mode)**: transaction initialize/verify, webhook signature verification, transfer recipient creation, transfers, transfer status updates via webhooks.
 - **Notifications**: in-app + transactional email notifications (Brevo/SMTP/Resend/noop), authenticated inbox listing, and read/unread controls. Best-effort delivery never interrupts financial transactions.
-- **Admin API**: database-authorised admin access, overview metrics, searchable/paginated user list, masked salary-account details, and salary pay-in history.
-- **Salary profile**: expected payday management and a salary-account status endpoint; account details remain explicitly unprovisioned until a provider confirms them.
+- **Admin API**: database-authorised admin access, overview metrics, searchable/paginated user list, masked salary-account details, salary pay-in history, admin profile/password management, and admin-initiated sandbox pay-ins (`/admin/payins`) that run through the same webhook and split path as a customer salary.
+- **Salary profile**: expected payday management and a salary-account status endpoint. Account details are shown only once a provider confirms them. If Paystack Dedicated Virtual Accounts are not enabled for the test integration, an optional, clearly labelled **simulated sandbox account** can be enabled with `SANDBOX_SIMULATED_SALARY_ACCOUNT=true` (off by default, test keys only). It is flagged `simulated: true` in the API and stored with provider `sandbox_simulated`; funds reach it only through the admin sandbox pay-in.
 - **Security**: input validation, auth middleware, rate limiting, CORS, request IDs, safe errors, webhook signature verification, SQL parameterization (pgx).
 - **Docs**: OpenAPI spec, Postman collection, design/tool-choice docs, curl examples.
 
@@ -55,7 +55,7 @@ internal/
   crypto/                # Argon2id hashing, token hashing
   db/                    # pgx pool + migration runner
   db/migrations/         # SQL migrations
-  email/                 # email sender (noop/smtp/resend)
+  email/                 # email sender (noop/smtp/resend/brevo)
   httpx/                 # router, middleware, responses, validation
   kyc/                   # Bytid client, KYC service, hosted sessions, webhook handler
   ledger/                # double-entry ledger service
@@ -298,7 +298,12 @@ A `render.yaml` is provided.
 
 The app listens on the `PORT` env var provided by Render and exposes `GET /health`.
 
-**Live API:** `<ADD LIVE RENDER URL HERE>` (health: `<URL>/health`, base: `<URL>/api/v1`)
+**Live API:** https://paysplit-api-j4o1.onrender.com
+
+- Health: https://paysplit-api-j4o1.onrender.com/health
+- Base URL: https://paysplit-api-j4o1.onrender.com/api/v1
+
+Render's free tier sleeps after inactivity, so the first request can take about a minute to respond.
 
 ## Security notes
 
@@ -342,6 +347,10 @@ All routes below are under `/api/v1` and require a Bearer access token unless no
 | `GET /admin/users?q=&limit=&offset=` | Search and paginate users |
 | `GET /admin/users/{id}` | User details with masked salary account |
 | `GET /admin/salary-payins` | Salary pay-in history |
+| `POST /admin/payins` | Start an admin sandbox salary pay-in for a verified user with an active salary account (send an `Idempotency-Key` header). Returns a Paystack test checkout URL; the pay-in is confirmed only by the signed webhook |
+| `GET /admin/payins`, `GET /admin/payins/{id}` | List and inspect admin pay-in runs and their split outcome |
+| `GET /admin/me`, `PATCH /admin/me` | Admin profile |
+| `POST /auth/change-password` | Change password (revokes refresh sessions) |
 
 Admin access is checked against `users.is_admin` on every request. To promote an existing account, edit the email in `scripts/bootstrap_admin.sql`, then run it against the production database through your trusted database console. Never expose the SQL script or grant admin access to an untrusted account. The admin signs in through the regular login endpoint and uses the resulting access token.
 
@@ -353,7 +362,7 @@ The repository includes a multi-stage `Dockerfile` and a Render Docker service d
 
 ## Assessment implementation boundaries
 
-This ZIP is a backend implementation and does not include a frontend or Figma deliverable. The following provider-dependent/unfinished items must be completed and verified before real-money production use:
+This repository is a backend implementation and does not include a frontend or Figma deliverable. The following provider-dependent/unfinished items must be completed and verified before real-money production use:
 
 - Production DVA account eligibility/approval and operational reconciliation of provider requests that remain pending after a timeout.
 - Admin-initiated salary pay-ins (`POST /admin/payins`) use Paystack test-mode initialisation and are confirmed only by the signed provider webhook. They require a verified user with an active salary account.
@@ -361,3 +370,7 @@ This ZIP is a backend implementation and does not include a frontend or Figma de
 - External KYC/payment provider credentials, account eligibility, webhook registration, sandbox end-to-end tests, production security review, and operational monitoring.
 
 No live-money credentials should be configured in this assessment build. Use provider sandbox credentials only.
+
+## Known gaps versus the PRD
+
+Not yet implemented: wallet category, optional target amount and description; beneficiary categories; user-facing rule status (Draft/Paused) and a priority cap of 10; separate first and last name (the API uses `full_name`); wallet-to-salary-account movement (FR-11, provider-dependent); user data export and account closure; enforcing email verification before financial actions; external error tracking. See `docs/PRODUCTION_READINESS.md`.
