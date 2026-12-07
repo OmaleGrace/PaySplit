@@ -1,0 +1,57 @@
+HTTP/2 200 
+date: Sun, 06 Dec 2026 23:56:52 GMT
+content-type: application/pdf
+content-length: 840
+content-disposition: attachment; filename=paysplit-statement.pdf
+rndr-id: 40c4810b-6f8a-47cd
+server: cloudflare
+vary: Origin
+x-render-origin-server: Render
+x-request-id: 73d9600f-d457-41ec-9f44-815799cb2f0b
+cf-cache-status: DYNAMIC
+cf-ray: a65f3ac78c8b4172-LHR
+alt-svc: h3=":443"; ma=86400
+
+%PDF-1.4
+%PaySplit Statement
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 276 >>
+stream
+BT /F1 9 Tf 50 760 Td 13 TL
+(PaySplit - Account Statement) Tj
+T*
+(Generated: 2026-12-06T23:56:52Z) Tj
+T*
+() Tj
+T*
+(DATE | REFERENCE | TYPE | STATUS | AMOUNT \(NGN\)) Tj
+T*
+(-----------------------------------------------------------------------------------------------) Tj
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000029 00000 n 
+0000000078 00000 n 
+0000000135 00000 n 
+0000000205 00000 n 
+0000000331 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+657
+%%EOF
