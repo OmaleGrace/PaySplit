@@ -30,6 +30,5 @@ These were not represented as completed in this archive and need separate implem
 - Wallet-to-salary-account movement, if the provider supports it.
 - User data export and full account closure workflow.
 - Document wallet closure semantics and expose a DELETE alias if required by the API contract.
-- Decide whether to enable and operationalize `RunScheduledSplits`; monthly salary splitting currently remains event-driven.
 - Add external error tracking (for example Sentry) and alerting.
 - Review preview endpoint so it reports tier-limit skips consistently with execution.

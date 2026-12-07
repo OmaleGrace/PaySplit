@@ -2,7 +2,7 @@
 
 This document explains the technology and library choices for the PaySplit backend.
 
-## Language: Go 1.22+
+## Language: Go 1.25+
 
 **Why:** Go is well-suited for financial backends: strong typing, explicit error handling, good performance, easy concurrency control, and simple deployment as a single static binary. The standard library is robust for HTTP, crypto, and testing.
 
@@ -58,7 +58,7 @@ This keeps the system deployable in sandbox environments while supporting real d
 
 ## Logging: `log/slog` (standard library)
 
-**Why:** Structured logs are essential for auditing and debugging. `slog` is built into Go 1.22+, avoiding extra dependencies.
+**Why:** Structured logs are essential for auditing and debugging. `slog` is built into the Go standard library, avoiding extra dependencies.
 
 ## Testing: Go `testing` package
 

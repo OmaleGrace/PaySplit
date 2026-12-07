@@ -32,7 +32,7 @@ This repository implements the PaySplit Talent Nation Backend Engineer assessmen
 
 ## Tech stack
 
-- **Go 1.22+**
+- **Go 1.25+**
 - **PostgreSQL** (persistent store)
 - **pgx/pgxpool** (DB driver/pool)
 - **Chi** (HTTP router)
@@ -74,7 +74,7 @@ scripts/                 # migration helper
 
 ### Prerequisites
 
-- Go 1.22+
+- Go 1.25+ (see `go.mod`)
 - PostgreSQL 14+ (local or hosted)
 - (Optional) `psql` CLI for running migrations manually
 
@@ -293,12 +293,12 @@ A `render.yaml` is provided.
    - `PAYSTACK_WEBHOOK_SECRET` (optional)
    - `BYTID_API_KEY`, `BYTID_WEBHOOK_SECRET` (and optionally `BYTID_BASE_URL`, `BYTID_REDIRECT_URL`)
    - `APP_BASE_URL` (your Render URL)
-3. Build command: `go build -o bin/paysplit ./cmd/api`
-4. Start command: `./bin/paysplit`
+3. Render builds from the included `Dockerfile` (`render.yaml` sets `env: docker`), so no separate build or start command is needed.
+4. After the first deploy, register the webhooks: `POST {APP_BASE_URL}/api/v1/webhooks/paystack` (Paystack) and `POST {APP_BASE_URL}/api/v1/webhooks/bytid` (Bytid).
 
 The app listens on the `PORT` env var provided by Render and exposes `GET /health`.
 
-**Note:** I cannot deploy to your Render account or verify a live URL without your credentials/access. The configuration is ready; deploy and then test `/health` and the auth flow.
+**Live API:** `<ADD LIVE RENDER URL HERE>` (health: `<URL>/health`, base: `<URL>/api/v1`)
 
 ## Security notes
 
@@ -316,6 +316,7 @@ Assessment project.
 
 ## PaySplit v1 financial behavior
 
+- Automatic splitting is event-driven by design: a confirmed salary pay-in (signed Paystack webhook) triggers the split for that pay cycle, and a unique pay-in reference plus a per-pay-in split-run key prevent a second run. There is deliberately no clock-based scheduler, because the PRD forbids splitting merely because the expected payday arrived. A background worker re-attempts splits for confirmed salary pay-ins that have no split run yet (missed-run recovery).
 - Split rules are monthly only. Expected payday is stored as informational profile data and never triggers an allocation on its own.
 - A confirmed pay-in to the user's active dedicated salary account is the automatic split trigger. Generic one-time wallet deposits are recorded but are not classified as salary.
 - Percentage rules are calculated from the original confirmed salary amount, not the balance remaining after earlier rules.
@@ -355,7 +356,7 @@ The repository includes a multi-stage `Dockerfile` and a Render Docker service d
 This ZIP is a backend implementation and does not include a frontend or Figma deliverable. The following provider-dependent/unfinished items must be completed and verified before real-money production use:
 
 - Production DVA account eligibility/approval and operational reconciliation of provider requests that remain pending after a timeout.
-- Admin-initiated salary pay-in flow through a confirmed provider account (the admin API currently exposes history, not a fake pay-in operation).
+- Admin-initiated salary pay-ins (`POST /admin/payins`) use Paystack test-mode initialisation and are confirmed only by the signed provider webhook. They require a verified user with an active salary account.
 - Provider-backed transfer reconciliation is implemented as status verification only; automatic resubmission is intentionally not performed when the provider outcome is uncertain.
 - External KYC/payment provider credentials, account eligibility, webhook registration, sandbox end-to-end tests, production security review, and operational monitoring.
 

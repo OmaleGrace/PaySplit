@@ -50,4 +50,4 @@ This is a backend assessment implementation. The repository is structured for a 
 - Wallet-to-salary-account movement (FR-11, "Should have").
 - First/last name fields (API uses a single `full_name`).
 - User data export and account closure.
-- `RunScheduledSplits` in `internal/splitter/scheduler.go` is not started anywhere and, if enabled, would split on a daily/weekly clock, which contradicts FR-08/FR-18 (expected date must never trigger a split). Remove it or gate it behind a confirmed-salary check before wiring it up.
+- The unused clock-based `RunScheduledSplits` scheduler was removed: splitting is triggered only by a confirmed salary pay-in (FR-08/FR-18).
