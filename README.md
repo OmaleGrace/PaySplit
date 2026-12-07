@@ -4,6 +4,14 @@ PaySplit is a Go backend for automated salary splitting. When a user receives in
 
 This repository implements the PaySplit Talent Nation Backend Engineer assessment as a working, testable API.
 
+## Demo video
+
+Watch the PaySplit project walkthrough on Loom:
+
+**[▶ Watch the PaySplit demo](https://www.loom.com/share/7964de5c341c484f91221e9182d790bd)**
+
+The walkthrough complements the API reference, Postman collection, and demo flow documented below.
+
 ## What’s implemented
 
 - **Auth**: register/login, Argon2id password hashing, JWT access + refresh tokens, refresh rotation, logout (session revocation), forgot/reset password, email verification.
@@ -259,25 +267,26 @@ The app sends transactional emails for:
 
 ## Testing
 
-Run unit tests:
+Run the checks from the repository root:
 
 ```bash
-go test ./...
-```
+# Confirm all Go files are formatted (prints files that need formatting)
+gofmt -l .
 
-Run vet:
-
-```bash
+# Static analysis and unit tests
 go vet ./...
+go test -race ./...
+
+# Compile the API
+go build ./cmd/api
+
+# Full local integration flow (requires PostgreSQL, psql, and Python 3)
+make e2e
 ```
 
-Format:
+`make e2e` starts the API against a throwaway PostgreSQL database and a fake Paystack server. It does not call real payment providers or move real money. See `docs/BUILD_VERIFICATION.md` for the verification status and `docs/DEMO_SCRIPT.md` for the walkthrough sequence.
 
-```bash
-gofmt -w .
-```
-
-The included tests cover money parsing/rounding, crypto password hashing/token hashing, JWT generation/validation, webhook signature verification, and split allocation engine correctness (including rounding, priority, and no-over-allocation invariants).
+The unit tests cover money parsing/rounding, crypto password hashing/token hashing, JWT generation/validation, webhook signature verification, and split allocation engine correctness (including rounding, priority, and no-over-allocation invariants). The GitHub Actions workflow also runs formatting, vet, race tests, a build, and the end-to-end checks.
 
 ## Deployment (Render)
 

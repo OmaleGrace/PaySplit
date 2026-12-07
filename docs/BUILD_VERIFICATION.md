@@ -1,15 +1,31 @@
-# Build verification record
+# Build verification
 
-Verified in a sandbox with Go 1.22.2 and PostgreSQL 16:
+## Current archive review status
 
-- `gofmt -l`, `go vet ./...`, `go build ./...`, `go test ./...`: clean.
-- All 10 migrations apply to an empty PostgreSQL 16 database.
-- `python3 scripts/e2e_local.py` (also `make e2e`): all checks pass. It drives the compiled API against a real PostgreSQL and a fake Paystack: register, KYC-verified user with salary account, four split rules (10% / 100,000 / 50,000 / 200,000 of a 600,000 salary), admin pay-in, signed webhook (bad signature rejected, duplicate delivery ignored), exactly one split run, each beneficiary paid exactly once, every ledger transaction balanced, the remainder left in the salary account, plus authorization, isolation, statements and admin read endpoints.
+The automated Go checks have **not been re-run successfully against this packaged archive** in the review environment.
 
-Defects found and fixed by this verification (they only appear against a real PostgreSQL):
+This repository's `go.mod` declares Go 1.25.0 and toolchain Go 1.27.4. The review environment only has Go 1.23.2, and automatic toolchain download was blocked by unavailable network access. Therefore, no new `go test`, race-test, vet, build, or end-to-end pass is claimed for this archive.
 
-1. `split_runs` status updates used one parameter as both an enum and text, so every split transaction rolled back.
-2. Every audit-log insert failed (text written into a UUID column), so the audit trail was empty.
-3. Admin queries could not scan enum columns and emitted UUIDs as byte arrays.
+Run the following from the repository root in GitHub Codespaces or CI with the Go toolchain declared in `go.mod`:
 
-Not verified here: real Paystack/Bytid sandbox calls (no credentials), Docker image build, the Render deployment, load tests. Dependencies were fetched via GitHub mirrors in the sandbox; run `go mod verify` and `go test ./...` once in your own environment.
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+go build ./cmd/api
+make e2e
+```
+
+The end-to-end test additionally requires Python 3, `psql`, and a reachable PostgreSQL server. It uses a fake Paystack server and does not make real provider calls.
+
+## Previously recorded verification
+
+An earlier verification record reported that the API passed unit tests, vet, build, migration application, and the local end-to-end flow against PostgreSQL 16 and a fake Paystack server. That earlier result is historical and has **not** been independently reproduced against this archive during the current review.
+
+The end-to-end scenario is intended to cover registration, KYC-backed salary account setup, split rules, an admin sandbox pay-in, signed and duplicate webhooks, a single split run, transfer idempotency, balanced ledger entries, authorization, tenant isolation, statements, and admin read endpoints.
+
+## Known limits of verification
+
+- Real Paystack and Bytid sandbox calls require credentials and were not performed as part of this archive review.
+- Docker image build and Render deployment were not re-run as part of this archive review.
+- Load testing and a production security review remain separate tasks.
